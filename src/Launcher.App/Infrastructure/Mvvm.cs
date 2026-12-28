@@ -36,7 +36,10 @@ public sealed class RelayCommand : ICommand
     }
 
     public bool CanExecute(object? parameter) => _can?.Invoke(parameter) ?? true;
-    public void Execute(object? parameter) => _exec(parameter);
+    public void Execute(object? parameter)
+    {
+        if (CanExecute(parameter)) _exec(parameter);
+    }
 }
 
 public sealed class AsyncRelayCommand : ICommand
@@ -60,6 +63,7 @@ public sealed class AsyncRelayCommand : ICommand
 
     public async void Execute(object? parameter)
     {
+        if (!CanExecute(parameter)) return;
         _running = true;
         CommandManager.InvalidateRequerySuggested();
         try { await _exec(parameter); }

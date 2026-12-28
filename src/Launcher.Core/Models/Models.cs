@@ -23,6 +23,7 @@ public sealed class ProjectProfile
 
     /// <summary>Корень воркспейса (кэшируется из p4 client -o).</summary>
     public string WorkspaceRoot { get; set; } = "";
+    public List<PendingSync> UnfinishedSyncs { get; set; } = new();
 
     /// <summary>Путь в депо для проверки коммитов. Пусто -> //{client}/... (весь view воркспейса).</summary>
     public string DepotScope { get; set; } = "";
@@ -47,6 +48,13 @@ public sealed class ProjectProfile
         var json = System.Text.Json.JsonSerializer.Serialize(this);
         return System.Text.Json.JsonSerializer.Deserialize<ProjectProfile>(json)!;
     }
+}
+
+/// <summary>Цель прерванного sync. Текст ошибки и имена файлов не сохраняем.</summary>
+public sealed record PendingSync(string Server, string User, string Client, string Scope, long? ChangeId, string? Label)
+{
+    public bool Matches(ProjectProfile p) => Server == p.P4Port && User == p.P4User &&
+        Client == p.P4Client && Scope == p.DepotScope;
 }
 
 public sealed class WindowPlacement
@@ -110,7 +118,8 @@ public sealed record VcsStatus(
     WorkspaceInfo Workspace,
     DateTime CheckedAt)
 {
-    public bool IsBehind => LatestChange > HaveChange;
+    public bool HasPartialChange { get; init; }
+    public bool IsBehind => HasPartialChange || LatestChange > HaveChange;
 }
 
 /// <summary>Файл, открытый в воркспейсе (p4 opened). Change == 0 — default changelist.</summary>
@@ -182,6 +191,7 @@ public sealed record CheckedOutFile(string DepotPath, string User, string Client
 public sealed record PendingChangelist(long Id, string Description, IReadOnlyList<OpenedFile> Files)
 {
     public bool IsDefault => Id == 0;
+    public bool CanSubmit => Files.Count > 0 && !Files.Any(f => f.NeedsResolve);
     public string Title => IsDefault ? "Default changelist" : $"CL {Id}";
 }
 

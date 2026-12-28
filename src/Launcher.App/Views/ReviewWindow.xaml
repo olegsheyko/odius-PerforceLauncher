@@ -1,0 +1,45 @@
+<Window x:Class="PerforceLauncher.App.Views.ReviewWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="{Binding Title}" Icon="/PerforceLauncher;component/Assets/app.ico" Style="{StaticResource AppWindow}"
+        Width="660" SizeToContent="Height" MinWidth="470" MaxHeight="650" WindowStartupLocation="CenterOwner">
+    <DockPanel Margin="24,22,24,20">
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,20,0,0" LastChildFill="False">
+            <Button DockPanel.Dock="Right" Content="Cancel" IsDefault="True" IsCancel="True"
+                    Style="{StaticResource PrimaryButton}" MinWidth="98"/>
+            <Button DockPanel.Dock="Right" Content="{Binding ActionText}" Click="Continue_Click" Margin="0,0,8,0"/>
+        </DockPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel>
+                <DockPanel>
+                    <Border Background="#1AF5B547" Width="42" Height="42" CornerRadius="21" Margin="0,0,14,0">
+                        <TextBlock Text="&#xE7BA;" Style="{StaticResource Glyph}" Foreground="{StaticResource Warn}" FontSize="18" HorizontalAlignment="Center"/>
+                    </Border>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Title}" FontFamily="{StaticResource DisplayFont}" FontSize="20" FontWeight="SemiBold"/>
+                        <TextBlock Text="{Binding Context}" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Context}"/>
+                    </StackPanel>
+                </DockPanel>
+                <TextBlock Text="{Binding Message}" TextWrapping="Wrap" Margin="0,18,0,14"/>
+                <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource CardBorder}" BorderThickness="1" CornerRadius="10">
+                    <ItemsControl ItemsSource="{Binding Items}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="14,11">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto" MaxWidth="210"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding Name}" TextWrapping="Wrap" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding Reason}" Foreground="{StaticResource Warn}" VerticalAlignment="Center"
+                                               TextWrapping="Wrap" FontWeight="SemiBold" TextAlignment="Right"/>
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </Border>
+                <TextBlock Text="{Binding Advice}" Margin="0,14,0,0" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</Window>

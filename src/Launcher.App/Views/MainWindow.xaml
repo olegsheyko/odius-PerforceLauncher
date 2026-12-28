@@ -19,8 +19,8 @@
 
     <Grid x:Name="RootGrid">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="268"/>
-            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="*" MinWidth="204" MaxWidth="268"/>
+            <ColumnDefinition Width="3.8*"/>
         </Grid.ColumnDefinitions>
 
         <!-- ================= Сайдбар ================= -->
@@ -52,9 +52,17 @@
                     </Button>
                 </Border>
 
-                <ListBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding Selected}" Margin="10,0,10,8"
+                <ListBox x:Name="ProfileList" ItemsSource="{Binding Profiles}" SelectedItem="{Binding Selected}" Margin="10,0,10,8"
                          ItemContainerStyle="{StaticResource ProfileItem}" BorderThickness="0" Background="Transparent"
                          HorizontalContentAlignment="Stretch" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.Style>
+                        <Style TargetType="ListBox" BasedOn="{StaticResource {x:Type ListBox}}">
+                            <Setter Property="IsEnabled" Value="True"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsBusy}" Value="True"><Setter Property="IsEnabled" Value="False"/></DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </ListBox.Style>
                     <ListBox.ItemTemplate>
                         <DataTemplate>
                             <Grid>
@@ -67,12 +75,12 @@
                                     <TextBlock Text="{Binding Initials}" Foreground="White" FontSize="12.5" FontWeight="SemiBold"
                                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                 </Border>
-                                <StackPanel Grid.Column="1" Margin="11,0,6,0" VerticalAlignment="Center">
+                                <StackPanel Grid.Column="1" Margin="11,0,6,0" VerticalAlignment="Center" ToolTip="{Binding Name}">
                                     <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                                    <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                    <DockPanel Margin="0,2,0,0" ToolTip="{Binding Subtitle}">
                                         <Ellipse Width="6" Height="6" Fill="{Binding StateBrush}" VerticalAlignment="Center" Margin="0,1,6,0"/>
                                         <TextBlock Text="{Binding Subtitle}" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
+                                    </DockPanel>
                                 </StackPanel>
                                 <Border Grid.Column="2" Background="{StaticResource Warn}" CornerRadius="9" MinWidth="20" Padding="6,1,6,2"
                                         VerticalAlignment="Center" Visibility="{Binding IsBehind, Converter={StaticResource BoolToVis}}"
@@ -97,12 +105,14 @@
 
             <!-- Шапка окна -->
             <Grid Grid.Row="0">
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="32,0,0,0">
+                <DockPanel VerticalAlignment="Center" Margin="32,0,320,0">
                     <TextBlock Text="Projects" Foreground="{StaticResource TextMuted}" FontSize="12"/>
                     <TextBlock Text="  /  " Foreground="{StaticResource TextMuted}" FontSize="12"/>
-                    <TextBlock Text="{Binding Selected.Name}" Foreground="{StaticResource TextSecondary}" FontSize="12"/>
-                </StackPanel>
+                    <TextBlock Text="{Binding Selected.Name}" Foreground="{StaticResource TextSecondary}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+                </DockPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
+                    <Button x:Name="CompactActivityButton" Style="{StaticResource GhostButton}" Content="Commit activity" Visibility="Collapsed"
+                            WindowChrome.IsHitTestVisibleInChrome="True" Margin="0,5,12,0" Click="ActivityToggle_Click" ToolTip="Show or hide the commit map"/>
                     <Button Style="{StaticResource CaptionButton}" Content="&#xE921;" Click="Minimize_Click"
                             WindowChrome.IsHitTestVisibleInChrome="True" ToolTip="Minimize"/>
                     <Button x:Name="MaxButton" Style="{StaticResource CaptionButton}" Content="&#xE922;" Click="Maximize_Click"
@@ -125,53 +135,62 @@
             </Grid>
 
             <!-- Контент выбранного проекта -->
-            <Grid Grid.Row="1" Margin="32,10,32,20" Visibility="{Binding HasSelection, Converter={StaticResource BoolToVis}}">
+            <Grid x:Name="ProjectArea" Grid.Row="1" Margin="24,4,24,8" SizeChanged="ProjectArea_SizeChanged"
+                  Visibility="{Binding HasSelection, Converter={StaticResource BoolToVis}}">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
+                <!-- Длинные подсказки и дополнительные действия прокручиваются отдельно от вкладок. -->
+                <ScrollViewer x:Name="HeaderScroll" MaxHeight="180" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                <StackPanel x:Name="ProjectOverview" SizeChanged="ProjectOverview_SizeChanged">
                 <!-- Заголовок проекта -->
-                <Grid Grid.Row="0">
+                <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <Border Width="54" Height="54" CornerRadius="14" Background="{Binding Selected.AvatarBrush}">
+                    <Border x:Name="ProjectAvatar" Width="54" Height="54" CornerRadius="14" Background="{Binding Selected.AvatarBrush}">
                         <TextBlock Text="{Binding Selected.Initials}" Foreground="White" FontSize="19" FontWeight="SemiBold"
                                    FontFamily="{StaticResource DisplayFont}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
-                    <StackPanel Grid.Column="1" Margin="16,0,12,0" VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="{Binding Selected.Name}" FontFamily="{StaticResource DisplayFont}" FontSize="26" FontWeight="SemiBold"
-                                       TextTrimming="CharacterEllipsis"/>
-                            <Border Background="{StaticResource SubtleFill}" CornerRadius="6" Padding="8,2,8,3" Margin="12,0,0,0" VerticalAlignment="Center"
+                    <DockPanel Grid.Column="1" Margin="16,0,12,0" VerticalAlignment="Center">
+                        <Grid x:Name="ProjectTitle" DockPanel.Dock="Top" HorizontalAlignment="Left">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="ProjectName" Text="{Binding Selected.Name}" FontFamily="{StaticResource DisplayFont}" FontSize="26" FontWeight="SemiBold"
+                                       ToolTip="{Binding Selected.Name}" TextTrimming="CharacterEllipsis"/>
+                            <Border Grid.Column="1" Background="{StaticResource SubtleFill}" CornerRadius="6" Padding="8,2,8,3" Margin="12,0,0,0" VerticalAlignment="Center"
                                     Visibility="{Binding Selected.EngineLabel, Converter={StaticResource HasValueToVis}}" ToolTip="Engine from EngineAssociation in the .uproject">
-                                <TextBlock Text="{Binding Selected.EngineLabel}" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"/>
+                                <TextBlock Text="{Binding Selected.EngineLabel}" MaxWidth="110" TextTrimming="CharacterEllipsis" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"/>
                             </Border>
-                        </StackPanel>
-                        <StackPanel Orientation="Horizontal" Margin="-6,4,0,0">
-                            <Button Style="{StaticResource GhostButton}" Command="{Binding SwitchWorkspaceCommand}" Padding="6,3" MinHeight="0"
-                                    ToolTip="Switch workspace…">
-                                <StackPanel Orientation="Horizontal">
+                        </Grid>
+                        <DockPanel x:Name="WorkspaceLine" Margin="-6,4,0,0" VerticalAlignment="Center">
+                            <Button Style="{StaticResource GhostButton}" Command="{Binding SwitchWorkspaceCommand}" Padding="6,3" MinHeight="0" MaxWidth="340"
+                                    AutomationProperties.Name="Switch workspace">
+                                <Button.ToolTip>
+                                    <TextBlock Text="{Binding Selected.Subtitle, StringFormat='Switch workspace ({0})'}"/>
+                                </Button.ToolTip>
+                                <DockPanel>
                                     <TextBlock Text="&#xE8B7;" Style="{StaticResource Glyph}" FontSize="12" Margin="0,1,7,0"/>
-                                    <TextBlock Text="{Binding Selected.Subtitle}" FontSize="12.5"/>
-                                    <TextBlock Text="&#xE70D;" Style="{StaticResource Glyph}" FontSize="9" Margin="7,2,0,0"/>
-                                </StackPanel>
+                                    <TextBlock DockPanel.Dock="Right" Text="&#xE70D;" Style="{StaticResource Glyph}" FontSize="9" Margin="7,2,0,0"/>
+                                    <TextBlock Text="{Binding Selected.Subtitle}" TextTrimming="CharacterEllipsis" FontSize="12.5"/>
+                                </DockPanel>
                             </Button>
                             <TextBlock Text="{Binding Selected.RootText}" Foreground="{StaticResource TextMuted}" FontSize="12"
-                                       VerticalAlignment="Center" Margin="6,0,0,0" TextTrimming="CharacterEllipsis"/>
-                        </StackPanel>
-                    </StackPanel>
+                                       VerticalAlignment="Center" Margin="6,0,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Selected.RootText}"/>
+                        </DockPanel>
+                    </DockPanel>
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button Style="{StaticResource IconButton}" Content="&#xE713;" Command="{Binding EditProfileCommand}" ToolTip="Project settings…"/>
                         <Button x:Name="MoreButton" Style="{StaticResource IconButton}" Content="&#xE712;" Click="MoreButton_Click" ToolTip="More" Margin="4,0,0,0">
                             <Button.ContextMenu>
-                                <ContextMenu>
+                                <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
                                     <MenuItem Header="Switch Workspace…" Command="{Binding SwitchWorkspaceCommand}"/>
                                     <MenuItem Header="Show in Explorer" Command="{Binding ShowInExplorerCommand}"/>
                                     <MenuItem Header="Copy Workspace Path" Command="{Binding CopyCommand}" CommandParameter="{Binding Selected.Model.WorkspaceRoot}"/>
@@ -181,6 +200,7 @@
                                     <Separator/>
                                     <MenuItem Header="Shelves…" Command="{Binding ShowShelvesCommand}" ToolTip="Changes kept on the server without submitting"/>
                                     <MenuItem Header="Labels…" Command="{Binding ShowLabelsCommand}" ToolTip="Releases and stable builds: sync the workspace to a label"/>
+                                    <MenuItem Header="Check Workspace…" Command="{Binding CheckWorkspaceCommand}" ToolTip="Find missing files and local changes outside checkout. Restore selected revisions."/>
                                     <MenuItem Header="Clean Up Disk…" Command="{Binding ShowCleanupCommand}" ToolTip="Delete Intermediate, DerivedDataCache and other generated folders"/>
                                     <Separator/>
                                     <MenuItem Header="Remove Project…" Command="{Binding RemoveProfileCommand}"/>
@@ -191,13 +211,49 @@
                 </Grid>
 
                 <!-- Статус + сводка -->
-                <Border Grid.Row="1" Style="{StaticResource Card}" Margin="0,22,0,0" Padding="0">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <Grid Margin="18,16">
+                <Border x:Name="StatusCard" Style="{StaticResource Card}" Margin="0,16,0,0" Padding="0" SizeChanged="StatusCard_SizeChanged">
+                    <DockPanel>
+                        <!-- В узкой карточке сводка занимает отдельную строку под статусом. -->
+                        <Border x:Name="Summary" DockPanel.Dock="Right" BorderBrush="{StaticResource Divider}" BorderThickness="1,0,0,0">
+                            <Border.Resources>
+                                <Style x:Key="SummaryField" TargetType="StackPanel">
+                                    <Setter Property="Margin" Value="16,0"/>
+                                    <Setter Property="MinWidth" Value="78"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Path=(DockPanel.Dock), ElementName=Summary}" Value="Bottom">
+                                            <Setter Property="Orientation" Value="Horizontal"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                                <Style x:Key="SummaryValue" TargetType="TextBlock">
+                                    <Setter Property="FontFamily" Value="{StaticResource DisplayFont}"/>
+                                    <Setter Property="FontWeight" Value="SemiBold"/>
+                                    <Setter Property="FontSize" Value="15"/>
+                                    <Setter Property="Margin" Value="0,4,0,0"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Path=(DockPanel.Dock), ElementName=Summary}" Value="Bottom">
+                                            <Setter Property="Margin" Value="8,2,0,2"/>
+                                            <Setter Property="FontSize" Value="12"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Resources>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <StackPanel Style="{StaticResource SummaryField}">
+                                    <TextBlock Text="SYNCED" Style="{StaticResource SectionLabel}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding Selected.HaveText}" Style="{StaticResource SummaryValue}"/>
+                                </StackPanel>
+                                <StackPanel Style="{StaticResource SummaryField}">
+                                    <TextBlock Text="ON SERVER" Style="{StaticResource SectionLabel}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding Selected.LatestText}" Style="{StaticResource SummaryValue}"/>
+                                </StackPanel>
+                                <StackPanel Style="{StaticResource SummaryField}">
+                                    <TextBlock Text="LOCAL CHANGES" Style="{StaticResource SectionLabel}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding PendingCountText}" Style="{StaticResource SummaryValue}"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                        <Grid x:Name="StatusBody" Margin="18,14">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
@@ -207,10 +263,17 @@
                                 <TextBlock Text="{Binding Selected.StateGlyph}" Style="{StaticResource Glyph}" FontSize="16"
                                            Foreground="{Binding Selected.StateBrush}" HorizontalAlignment="Center"/>
                             </Border>
-                            <StackPanel Grid.Column="1" Margin="14,0,12,0" VerticalAlignment="Center">
-                                <TextBlock Text="{Binding Selected.StatusTitle}" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                            <StackPanel Grid.Column="1" Margin="12,0,10,0" VerticalAlignment="Center">
+                                <DockPanel HorizontalAlignment="Left">
+                                    <Button DockPanel.Dock="Right" Content="Review sync…" Command="{Binding ReviewSyncCommand}"
+                                            Style="{StaticResource GhostButton}" Foreground="{StaticResource Warn}"
+                                            Margin="10,0,0,0" Padding="3,0" MinHeight="22"
+                                            Visibility="{Binding Selected.HasSyncIssue, Converter={StaticResource BoolToVis}}"/>
+                                    <TextBlock Text="{Binding Selected.StatusTitle}" FontSize="15" FontWeight="SemiBold"
+                                               TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                </DockPanel>
                                 <TextBlock Text="{Binding Selected.StatusSubtitle}" FontSize="12.5" Foreground="{StaticResource TextSecondary}"
-                                           Margin="0,3,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Selected.StatusSubtitle}"/>
+                                           Margin="0,2,0,0" TextWrapping="Wrap" ToolTip="{Binding Selected.StatusSubtitle}"/>
                             </StackPanel>
                             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                                 <!-- Get Latest: акцентная, когда есть что забрать -->
@@ -234,35 +297,26 @@
                                         Margin="6,0,0,0" ToolTip="Check for updates (F5)"/>
                             </StackPanel>
                         </Grid>
-                        <!-- Сводка -->
-                        <Border Grid.Column="1" BorderBrush="{StaticResource Divider}" BorderThickness="1,0,0,0">
-                            <StackPanel Orientation="Horizontal" Margin="6,0,10,0" VerticalAlignment="Center">
-                                <StackPanel Margin="16,0" MinWidth="78">
-                                    <TextBlock Text="SYNCED" Style="{StaticResource SectionLabel}"/>
-                                    <TextBlock Text="{Binding Selected.HaveText}" FontSize="15" FontWeight="SemiBold" Margin="0,4,0,0" FontFamily="{StaticResource DisplayFont}"/>
-                                </StackPanel>
-                                <StackPanel Margin="16,0" MinWidth="78">
-                                    <TextBlock Text="ON SERVER" Style="{StaticResource SectionLabel}"/>
-                                    <TextBlock Text="{Binding Selected.LatestText}" FontSize="15" FontWeight="SemiBold" Margin="0,4,0,0" FontFamily="{StaticResource DisplayFont}"/>
-                                </StackPanel>
-                                <StackPanel Margin="16,0" MinWidth="88">
-                                    <TextBlock Text="LOCAL CHANGES" Style="{StaticResource SectionLabel}"/>
-                                    <TextBlock Text="{Binding PendingCountText}" FontSize="15" FontWeight="SemiBold" Margin="0,4,0,0" FontFamily="{StaticResource DisplayFont}"/>
-                                </StackPanel>
-                            </StackPanel>
-                        </Border>
-                    </Grid>
+                    </DockPanel>
                 </Border>
 
                 <!-- Подсказки: нет .sln, изменились build-файлы, путь к проекту -->
-                <StackPanel Grid.Row="2">
-                    <Border Margin="0,10,0,0" CornerRadius="10" Padding="14,8,8,8" BorderThickness="1"
-                            Visibility="{Binding HasHint, Converter={StaticResource BoolToVis}}">
+                <StackPanel>
+                    <Border Margin="0,10,0,0" CornerRadius="10" Padding="14,8,8,8" BorderThickness="1">
                         <Border.Style>
                             <Style TargetType="Border">
+                                <Setter Property="Visibility" Value="{Binding HasHint, Converter={StaticResource BoolToVis}}"/>
                                 <Setter Property="Background" Value="#0DFFFFFF"/>
                                 <Setter Property="BorderBrush" Value="{StaticResource CardBorder}"/>
                                 <Style.Triggers>
+                                    <!-- Во вкладке Pending уже видна панель Resolve. -->
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding IsSelected, ElementName=PendingTab}" Value="True"/>
+                                            <Condition Binding="{Binding HintIsResolve}" Value="True"/>
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                    </MultiDataTrigger>
                                     <!-- «Нужно собрать C++» — янтарный акцент, чтобы не потерялось среди обычных подсказок -->
                                     <DataTrigger Binding="{Binding HintIsBuild}" Value="True">
                                         <Setter Property="Background" Value="#14F5B547"/>
@@ -297,30 +351,30 @@
                 </StackPanel>
 
                 <!-- Запуск -->
-                <StackPanel Grid.Row="3">
-                <WrapPanel Margin="0,20,0,0">
-                    <Button Style="{StaticResource PrimaryButton}" Command="{Binding PrimaryAction.Command}" MinWidth="230" Padding="18,9" Margin="0,0,10,0"
+                <WrapPanel x:Name="LaunchActions" Margin="0,16,0,0">
+                    <Button x:Name="LaunchButton" Style="{StaticResource PrimaryButton}" Command="{Binding PrimaryAction.Command}"
+                            MinWidth="218" MinHeight="{Binding MinHeight, ElementName=ActionButtons}" Padding="14,2" Margin="0,0,8,0"
                             ToolTip="{Binding PrimaryAction.ToolTipText}" ToolTipService.ShowOnDisabled="True" HorizontalContentAlignment="Left">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE768;" Style="{StaticResource Glyph}" FontSize="18" Margin="0,0,13,0"/>
                             <StackPanel>
                                 <TextBlock Text="Launch Unreal" FontSize="14" FontWeight="SemiBold"/>
-                                <TextBlock Text="{Binding PrimaryAction.Detail}" FontSize="11.5" FontWeight="Normal" Opacity="0.65"
+                                <TextBlock Text="{Binding PrimaryAction.Detail}" FontSize="11.5" FontWeight="Normal" Opacity="0.65" MaxWidth="154" TextTrimming="CharacterEllipsis"
                                            Visibility="{Binding PrimaryAction.Detail, Converter={StaticResource HasValueToVis}}"/>
                             </StackPanel>
                         </StackPanel>
                     </Button>
-                    <ItemsControl ItemsSource="{Binding SecondaryActions}">
+                    <ItemsControl x:Name="ActionButtons" MinHeight="54" ItemsSource="{Binding SecondaryActions}">
                         <ItemsControl.ItemsPanel>
                             <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
                         </ItemsControl.ItemsPanel>
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
                                 <Button Command="{Binding Command}" ToolTip="{Binding ToolTipText}" ToolTipService.ShowOnDisabled="True"
-                                        Padding="16,0" MinHeight="54" Margin="0,0,10,0">
+                                        Padding="10,0" MinHeight="{Binding MinHeight, RelativeSource={RelativeSource AncestorType=ItemsControl}}" Margin="0,0,8,0">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="{Binding Glyph}" Style="{StaticResource Glyph}" FontSize="15" Margin="0,0,10,0"/>
-                                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="380"/>
                                     </StackPanel>
                                 </Button>
                             </DataTemplate>
@@ -328,7 +382,7 @@
                     </ItemsControl>
                     <!-- Сборка C++: точка-индикатор, когда код новее собранных DLL -->
                     <Button Command="{Binding BuildProjectCommand}" ToolTip="{Binding BuildToolTip}" ToolTipService.ShowOnDisabled="True"
-                            Padding="16,0" MinHeight="54" Margin="0,0,10,0" Visibility="{Binding CanBuild, Converter={StaticResource BoolToVis}}">
+                            Padding="10,0" MinHeight="{Binding MinHeight, ElementName=ActionButtons}" Margin="0,0,8,0" Visibility="{Binding CanBuild, Converter={StaticResource BoolToVis}}">
                         <StackPanel Orientation="Horizontal">
                             <Grid Margin="0,0,10,0">
                                 <TextBlock Text="&#xE90F;" Style="{StaticResource Glyph}" FontSize="15"/>
@@ -339,26 +393,18 @@
                         </StackPanel>
                     </Button>
                 </WrapPanel>
+                </StackPanel>
                     <!-- Карта активности: сабмиты по дням, как contributions на GitHub -->
-                    <Border Style="{StaticResource Card}" Margin="0,14,0,0" Padding="16,8,12,10">
+                    <Border x:Name="ActivityCard" Style="{StaticResource Card}" Margin="0,12,0,0" Padding="16,6,12,8">
                         <StackPanel>
                             <DockPanel>
-                                <Button DockPanel.Dock="Right" Command="{Binding ToggleActivityCommand}" Width="26" Height="26" FontSize="10"
-                                        ToolTip="Show or hide the activity map">
-                                    <Button.Style>
-                                        <Style TargetType="Button" BasedOn="{StaticResource IconButton}">
-                                            <Setter Property="Content" Value="&#xE70E;"/>
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding ShowActivity}" Value="False"><Setter Property="Content" Value="&#xE70D;"/></DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </Button.Style>
-                                </Button>
+                                <Button x:Name="ActivityToggle" DockPanel.Dock="Right" Click="ActivityToggle_Click" Width="26" Height="26" FontSize="10"
+                                        Style="{StaticResource IconButton}" ToolTip="Show or hide the commit map"/>
                                 <Button DockPanel.Dock="Right" Command="{Binding RefreshActivityCommand}" Style="{StaticResource IconButton}" Width="26" Height="26" FontSize="11"
-                                        Content="&#xE72C;" ToolTip="Reload the activity map" Margin="0,0,4,0"
-                                        Visibility="{Binding ShowActivity, Converter={StaticResource BoolToVis}}"/>
+                                        Content="&#xE72C;" ToolTip="Reload the commit map" Margin="0,0,4,0"
+                                        Visibility="{Binding Visibility, ElementName=ActivityBody}"/>
                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0"
-                                            Visibility="{Binding ShowActivity, Converter={StaticResource BoolToVis}}">
+                                            Visibility="{Binding Visibility, ElementName=ActivityBody}">
                                     <TextBlock Text="Less" FontSize="10" Foreground="{StaticResource TextMuted}" Margin="0,0,5,0" VerticalAlignment="Center"/>
                                     <Border Width="10" Height="10" Margin="1" CornerRadius="2" Background="#14F2F2F3"/>
                                     <Border Width="10" Height="10" Margin="1" CornerRadius="2" Background="#44F2F2F3"/>
@@ -368,11 +414,11 @@
                                     <TextBlock Text="More" FontSize="10" Foreground="{StaticResource TextMuted}" Margin="5,0,0,0" VerticalAlignment="Center"/>
                                 </StackPanel>
                                 <ToggleButton DockPanel.Dock="Right" Content="Only me" IsChecked="{Binding Activity.MineOnly, Mode=TwoWay}" Padding="10,2" MinHeight="0" FontSize="12" Margin="0,0,8,0"
-                                              ToolTip="Show only your own commits" Visibility="{Binding ShowActivity, Converter={StaticResource BoolToVis}}"/>
-                                <TextBlock Text="ACTIVITY" Style="{StaticResource SectionLabel}" VerticalAlignment="Center"/>
-                                <TextBlock Text="{Binding Activity.Summary}" Margin="12,0,0,0" FontSize="12" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                              ToolTip="Show only your own commits" Visibility="{Binding Visibility, ElementName=ActivityBody}"/>
+                                <TextBlock Text="COMMIT ACTIVITY" Style="{StaticResource SectionLabel}" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding Activity.Summary}" ToolTip="{Binding Activity.Summary}" Margin="12,0,0,0" FontSize="12" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                             </DockPanel>
-                            <StackPanel Margin="0,8,0,0" Visibility="{Binding ShowActivity, Converter={StaticResource BoolToVis}}">
+                            <StackPanel x:Name="ActivityBody" Margin="0,8,0,0">
                                 <TextBlock Text="{Binding Activity.Error}" Foreground="{StaticResource Danger}" FontSize="12" TextWrapping="Wrap"
                                            Visibility="{Binding Activity.Error, Converter={StaticResource HasValueToVis}}"/>
                                 <Viewbox HorizontalAlignment="Left" StretchDirection="DownOnly" Stretch="Uniform"
@@ -429,9 +475,10 @@
                         </StackPanel>
                     </Border>
                 </StackPanel>
+                </ScrollViewer>
 
                 <!-- Вкладки -->
-                <Border Grid.Row="4" Style="{StaticResource Card}" Margin="0,22,0,0" Padding="18,4,18,12">
+                <Border Grid.Row="1" Style="{StaticResource Card}" Margin="0,10,0,0" Padding="16,2,16,8">
                     <TabControl x:Name="MainTabs" Background="Transparent" BorderThickness="0" Padding="0"
                                 SelectionChanged="MainTabs_SelectionChanged" ItemContainerStyle="{StaticResource UnderlineTab}">
 
@@ -448,7 +495,7 @@
                             <Grid Margin="0,8,0,0">
                                 <DataGrid x:Name="IncomingGrid" ItemsSource="{Binding Selected.NewChanges}" Style="{StaticResource FlatGrid}">
                                     <DataGrid.ContextMenu>
-                                        <ContextMenu>
+                                        <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
                                             <MenuItem Header="Copy CL Number" Command="{Binding CopyCommand}"
                                                       CommandParameter="{Binding PlacementTarget.SelectedItem.Id, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                             <MenuItem Header="Copy Description" Command="{Binding CopyCommand}"
@@ -463,15 +510,18 @@
                                     </DataGrid.Columns>
                                 </DataGrid>
                                 <StackPanel Style="{StaticResource EmptyState}" Visibility="{Binding HasItems, ElementName=IncomingGrid, Converter={StaticResource InverseBoolToVis}}">
-                                    <TextBlock Text="&#xE73E;" Style="{StaticResource Glyph}" FontSize="22" Foreground="{StaticResource Ok}" HorizontalAlignment="Center"/>
-                                    <TextBlock Text="You're up to date" FontSize="14" FontWeight="SemiBold" Margin="0,10,0,2" HorizontalAlignment="Center"/>
-                                    <TextBlock Text="New commits from your team will show up here." Foreground="{StaticResource TextMuted}" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="{Binding Selected.StateGlyph}" Style="{StaticResource Glyph}" FontSize="22" Foreground="{Binding Selected.StateBrush}" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="{Binding Selected.StatusTitle}" FontSize="14" FontWeight="SemiBold" Margin="0,10,0,2" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="New commits from your team will show up here." Foreground="{StaticResource TextMuted}" HorizontalAlignment="Center"
+                                               Visibility="{Binding Selected.HasSyncIssue, Converter={StaticResource InverseBoolToVis}}"/>
+                                    <TextBlock Text="Use Review sync above to see what happened." Foreground="{StaticResource TextMuted}" HorizontalAlignment="Center"
+                                               Visibility="{Binding Selected.HasSyncIssue, Converter={StaticResource BoolToVis}}"/>
                                 </StackPanel>
                             </Grid>
                         </TabItem>
 
                         <!-- Локальные изменения / submit -->
-                        <TabItem>
+                        <TabItem x:Name="PendingTab">
                             <TabItem.Header>
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="Pending"/>
@@ -480,27 +530,40 @@
                                     </Border>
                                 </StackPanel>
                             </TabItem.Header>
-                            <DockPanel Margin="0,12,0,0">
+                            <DockPanel Margin="0,8,0,0" SizeChanged="PendingPanel_SizeChanged">
+                                <ScrollViewer x:Name="PendingAlerts" DockPanel.Dock="Top" MaxHeight="48"
+                                              HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                                <StackPanel>
+                                <TextBlock Text="{Binding PendingError}" Foreground="{StaticResource Danger}" TextWrapping="Wrap" Margin="0,0,0,4"
+                                           Visibility="{Binding PendingError, Converter={StaticResource HasValueToVis}}"/>
                                 <!-- Конфликты после sync: submit невозможен, пока файлы не решены -->
-                                <Border DockPanel.Dock="Top" Margin="0,0,0,10" Padding="14,8,8,8" CornerRadius="10" Background="#14F2555A" BorderBrush="#59F2555A" BorderThickness="1"
+                                <Border Margin="0,0,0,6" Padding="12,4,6,4" CornerRadius="10" Background="#14F2555A" BorderBrush="#59F2555A" BorderThickness="1"
                                         Visibility="{Binding HasUnresolved, Converter={StaticResource BoolToVis}}">
                                     <DockPanel>
-                                        <Button DockPanel.Dock="Right" Content="Resolve…" Command="{Binding ResolveCommand}" Style="{StaticResource PrimaryButton}" Padding="14,5"/>
+                                        <Button DockPanel.Dock="Right" Content="Resolve…" Command="{Binding ResolveCommand}" Style="{StaticResource PrimaryButton}" Padding="12,2" MinHeight="26"/>
                                         <TextBlock DockPanel.Dock="Left" Text="&#xE7BA;" Style="{StaticResource Glyph}" FontSize="14" Foreground="{StaticResource Danger}" Margin="0,0,12,0"/>
                                         <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}">
-                                            <Run Text="{Binding UnresolvedText, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
-                                            <Run Text=": a teammate submitted a newer version while you had them open. Submit is blocked until you resolve."/>
+                                            <Run Text="{Binding UnresolvedText, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/><Run Text=". Resolve conflicts before submitting."/>
                                         </TextBlock>
                                     </DockPanel>
                                 </Border>
-                                <Border DockPanel.Dock="Top" Margin="0,0,0,10" Padding="14,8,12,8" CornerRadius="10" Background="#14F5B547" BorderBrush="#59F5B547" BorderThickness="1"
+                                <Border Margin="0,0,0,6" Padding="12,4" CornerRadius="10" Background="#14F5B547" BorderBrush="#59F5B547" BorderThickness="1"
                                         Visibility="{Binding HasShared, Converter={StaticResource BoolToVis}}">
                                     <DockPanel>
                                         <TextBlock DockPanel.Dock="Left" Text="&#xE716;" Style="{StaticResource Glyph}" FontSize="14" Foreground="{StaticResource Warn}" Margin="0,0,12,0" VerticalAlignment="Center"/>
                                         <TextBlock Text="{Binding SharedText}" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}"/>
                                     </DockPanel>
                                 </Border>
+                                </StackPanel>
+                                </ScrollViewer>
                                 <WrapPanel DockPanel.Dock="Top">
+                                    <WrapPanel.Style>
+                                        <Style TargetType="WrapPanel">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsBusy}" Value="True"><Setter Property="IsEnabled" Value="False"/></DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </WrapPanel.Style>
                                     <WrapPanel.Resources>
                                         <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
                                             <Setter Property="Padding" Value="11,5"/>
@@ -519,17 +582,26 @@
                                     <Button Content="New Changelist…" Command="{Binding NewChangelistCommand}"/>
                                     <Button x:Name="MoveButton" Content="Move To  ▾" Click="MoveButton_Click" IsEnabled="{Binding CanMoveFiles}" ToolTipService.ShowOnDisabled="True"
                                             ToolTip="Move the selected files (or all files of the selected changelist) to another changelist"/>
-                                    <Button Content="Edit Description…" Command="{Binding EditDescriptionCommand}"/>
-                                    <Button Content="Delete Changelist" Command="{Binding DeleteChangelistCommand}" ToolTip="Delete an empty numbered changelist"/>
-                                    <Button Content="Revert…" Command="{Binding RevertCommand}" ToolTip="Discard local changes in the selected files"/>
+                                    <StackPanel x:Name="PendingExtra" Orientation="Horizontal">
+                                        <Button Content="Edit Description…" Command="{Binding EditDescriptionCommand}"/>
+                                        <Button Content="Delete Changelist" Command="{Binding DeleteChangelistCommand}" ToolTip="Delete an empty numbered changelist"/>
+                                        <Button Content="Revert…" Command="{Binding RevertCommand}" ToolTip="Discard local changes in the selected files"/>
+                                    </StackPanel>
+                                    <Button x:Name="PendingMore" Content="More  ▾" Click="MoreButton_Click" Visibility="Collapsed" ToolTip="More pending actions">
+                                        <Button.ContextMenu>
+                                            <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+                                                <MenuItem Header="Edit Description…" Command="{Binding EditDescriptionCommand}"/>
+                                                <MenuItem Header="Delete Changelist" Command="{Binding DeleteChangelistCommand}" ToolTip="Delete an empty numbered changelist"/>
+                                                <MenuItem Header="Revert…" Command="{Binding RevertCommand}" ToolTip="Discard local changes in the selected files"/>
+                                            </ContextMenu>
+                                        </Button.ContextMenu>
+                                    </Button>
                                 </WrapPanel>
-                                <TextBlock DockPanel.Dock="Top" Text="{Binding PendingError}" Foreground="{StaticResource Danger}" TextWrapping="Wrap" Margin="0,0,0,4"
-                                           Visibility="{Binding PendingError, Converter={StaticResource HasValueToVis}}"/>
                                 <Grid>
                                     <DataGrid x:Name="PendingList" ItemsSource="{Binding PendingFiles}" Style="{StaticResource FlatGrid}"
                                               SelectionMode="Extended" SelectionChanged="PendingList_SelectionChanged">
                                         <DataGrid.ContextMenu>
-                                            <ContextMenu>
+                                            <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
                                                 <MenuItem Header="Show in Explorer" Command="{Binding RevealCommand}"
                                                           CommandParameter="{Binding PlacementTarget.SelectedItem.File.LocalPath, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                                 <MenuItem Header="Copy Local Path" Command="{Binding CopyCommand}"
@@ -568,7 +640,7 @@
                                                      DataContext — группа, её Name — ChangelistHeaderViewModel. -->
                                                 <GroupStyle.HeaderTemplate>
                                                     <DataTemplate>
-                                                        <Border x:Name="Card" Margin="0,10,8,4" CornerRadius="8" BorderThickness="1"
+                                                        <Border x:Name="Card" Margin="0,6,8,2" CornerRadius="8" BorderThickness="1"
                                                                 BorderBrush="Transparent" Background="Transparent">
                                                             <Grid>
                                                                 <Grid.ColumnDefinitions>
@@ -650,6 +722,8 @@
                                             <DataGridTextColumn Header="FILE" Binding="{Binding DisplayPath}" Width="*">
                                                 <DataGridTextColumn.ElementStyle>
                                                     <Style TargetType="TextBlock">
+                                                        <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                                                        <Setter Property="ToolTip" Value="{Binding DisplayPath}"/>
                                                         <Style.Triggers>
                                                             <DataTrigger Binding="{Binding IsIgnored}" Value="True">
                                                                 <Setter Property="Foreground" Value="{StaticResource Warn}"/>
@@ -670,11 +744,21 @@
                                             <DataGridTextColumn Header="TYPE" Binding="{Binding Type}" Width="110"/>
                                         </DataGrid.Columns>
                                     </DataGrid>
-                                    <StackPanel Style="{StaticResource EmptyState}" Visibility="{Binding HasItems, ElementName=PendingList, Converter={StaticResource InverseBoolToVis}}">
+                                    <StackPanel>
+                                        <StackPanel.Style>
+                                            <Style TargetType="StackPanel" BasedOn="{StaticResource EmptyState}">
+                                                <Setter Property="Visibility" Value="{Binding PendingError, Converter={StaticResource HasValueToVis}, ConverterParameter=invert}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding HasItems, ElementName=PendingList}" Value="True">
+                                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </StackPanel.Style>
                                         <TextBlock Text="&#xE8A5;" Style="{StaticResource Glyph}" FontSize="22" Foreground="{StaticResource TextMuted}" HorizontalAlignment="Center"/>
                                         <TextBlock Text="No local changes" FontSize="14" FontWeight="SemiBold" Margin="0,10,0,2" HorizontalAlignment="Center"/>
                                         <TextBlock Text="Checked-out files appear here. Edited without checkout? Use Reconcile Offline Work."
-                                                   Foreground="{StaticResource TextMuted}" HorizontalAlignment="Center"/>
+                                                   Foreground="{StaticResource TextMuted}" HorizontalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center"/>
                                     </StackPanel>
                                 </Grid>
                             </DockPanel>
@@ -706,7 +790,7 @@
                                                  ToolTip="Filters by file path, person, workspace, action or CL number. Several words must all match."/>
                                         <TextBlock Text="&#xE721;" Style="{StaticResource Glyph}" FontSize="12" Foreground="{StaticResource TextMuted}"
                                                    Margin="12,0,0,0" IsHitTestVisible="False"/>
-                                        <TextBlock Text="Search by file, person or CL" Foreground="{StaticResource TextMuted}"
+                                        <TextBlock Text="Search by file, person or CL" Foreground="{StaticResource TextMuted}" TextTrimming="CharacterEllipsis"
                                                    IsHitTestVisible="False" VerticalAlignment="Center" Margin="34,0,0,0"
                                                    Visibility="{Binding CheckoutFilter, Converter={StaticResource HasValueToVis}, ConverterParameter=invert}"/>
                                     </Grid>
@@ -722,6 +806,7 @@
                                     </TextBlock.Style>
                                 </TextBlock>
                                 <TextBlock DockPanel.Dock="Top" Text="{Binding CheckoutError}" Foreground="{StaticResource Danger}" TextWrapping="Wrap" Margin="0,0,0,6"
+                                           TextTrimming="CharacterEllipsis" MaxHeight="38" ToolTip="{Binding CheckoutError}"
                                            Visibility="{Binding CheckoutError, Converter={StaticResource HasValueToVis}}"/>
                                 <Grid>
                                     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
@@ -764,7 +849,7 @@
                                                                     <Border DockPanel.Dock="Right" Style="{StaticResource CountBadge}">
                                                                         <TextBlock Text="{Binding CountText}" FontSize="11"/>
                                                                     </Border>
-                                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding WorkspacesText}" ToolTip="{Binding WorkspacesTooltip}"
+                                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding WorkspacesText}" ToolTip="{Binding WorkspacesTooltip}" MaxWidth="190" TextTrimming="CharacterEllipsis"
                                                                                Foreground="{StaticResource TextMuted}" FontSize="12" VerticalAlignment="Center" Margin="8,0,0,0"/>
                                                                     <Border DockPanel.Dock="Right" Style="{StaticResource CountBadge}" Background="#26F5B547"
                                                                             Visibility="{Binding HasLocked, Converter={StaticResource BoolToVis}}"
@@ -782,7 +867,7 @@
                                                                     </StackPanel>
                                                                 </DockPanel>
                                                                 <ToggleButton.ContextMenu>
-                                                                    <ContextMenu>
+                                                                    <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
                                                                         <MenuItem Header="Copy User Name" Command="{Binding CopyUserCommand}"/>
                                                                     </ContextMenu>
                                                                 </ToggleButton.ContextMenu>
@@ -805,7 +890,7 @@
                                                                                                         <DataTemplate>
                                                                                                             <Border x:Name="Row" Background="Transparent" CornerRadius="6" Padding="8,6">
                                                                                                                 <Border.ContextMenu>
-                                                                                                                    <ContextMenu>
+                                                                                                                    <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
                                                                                                                         <MenuItem Header="Copy Depot Path" Command="{Binding CopyPathCommand}"/>
                                                                                                                         <MenuItem Header="Copy File Name" Command="{Binding CopyNameCommand}"/>
                                                                                                                         <Separator/>
@@ -871,12 +956,12 @@
 
                         <!-- История -->
                         <TabItem x:Name="HistoryTab" Header="History">
-                            <Grid Margin="0,12,0,0">
+                            <Grid Margin="0,8,0,0">
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="*" MinHeight="110"/>
+                                    <RowDefinition Height="2*" MinHeight="78"/>
                                     <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="130" MinHeight="60"/>
+                                    <RowDefinition Height="*" MinHeight="76"/>
                                 </Grid.RowDefinitions>
 
                                 <DockPanel Grid.Row="0" Margin="0,0,0,8">
@@ -906,7 +991,7 @@
                                 <DataGrid Grid.Row="1" x:Name="HistoryGrid" ItemsSource="{Binding HistoryView}" Style="{StaticResource FlatGrid}"
                                           SelectionMode="Single" SelectedItem="{Binding SelectedHistory, Mode=TwoWay}">
                                     <DataGrid.ContextMenu>
-                                        <ContextMenu>
+                                        <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
                                             <MenuItem Header="Copy CL Number" Command="{Binding CopyCommand}"
                                                       CommandParameter="{Binding PlacementTarget.SelectedItem.Id, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                             <MenuItem Header="Copy Description" Command="{Binding CopyCommand}"
@@ -955,9 +1040,9 @@
                                     </Border>
                                     <DockPanel Grid.Column="2">
                                         <TextBlock DockPanel.Dock="Top" Text="{Binding HistoryFilesInfo}" Style="{StaticResource SectionLabel}" Margin="4,0,0,2"/>
-                                        <DataGrid ItemsSource="{Binding HistoryFiles}" Style="{StaticResource FlatGrid}" RowHeight="28">
+                                        <DataGrid ItemsSource="{Binding HistoryFiles}" Style="{StaticResource FlatGrid}" RowHeight="28" ColumnHeaderHeight="26">
                                             <DataGrid.ContextMenu>
-                                                <ContextMenu>
+                                                <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
                                                     <MenuItem Header="Copy Depot Path" Command="{Binding CopyCommand}"
                                                               CommandParameter="{Binding PlacementTarget.SelectedItem.DepotPath, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                                     <Separator/>
@@ -992,14 +1077,14 @@
             </StackPanel>
 
             <!-- Журнал операций -->
-            <Border Grid.Row="2" Background="{StaticResource LogBg}" BorderBrush="{StaticResource Divider}" BorderThickness="0,1,0,0" Height="180"
+            <Border x:Name="LogPanel" Grid.Row="2" Background="{StaticResource LogBg}" BorderBrush="{StaticResource Divider}" BorderThickness="0,1,0,0" Height="88"
                     Visibility="{Binding IsLogOpen, Converter={StaticResource BoolToVis}}">
                 <DockPanel>
-                    <Grid DockPanel.Dock="Top" Margin="32,8,16,2">
-                        <TextBlock Text="ACTIVITY" Style="{StaticResource SectionLabel}" VerticalAlignment="Center"/>
+                    <Grid DockPanel.Dock="Top" Margin="24,2,16,0">
+                        <TextBlock Text="OPERATION LOG" Style="{StaticResource SectionLabel}" VerticalAlignment="Center"/>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                             <Button Style="{StaticResource IconButton}" Width="28" Height="28" FontSize="12" Content="&#xE8C8;"
-                                    Command="{Binding CopyCommand}" CommandParameter="{Binding Output}" ToolTip="Copy log"/>
+                                    Command="{Binding CopyCommand}" CommandParameter="{Binding Output}" ToolTip="Copy operation log"/>
                             <Button Style="{StaticResource IconButton}" Width="28" Height="28" FontSize="10" Content="&#xE711;"
                                     Command="{Binding ToggleLogCommand}" ToolTip="Hide (Ctrl+L)"/>
                         </StackPanel>
@@ -1007,36 +1092,36 @@
                     <TextBox x:Name="LogBox" Text="{Binding Output, Mode=OneWay}" IsReadOnly="True" Background="Transparent" BorderThickness="0"
                              FontFamily="{StaticResource MonoFont}" FontSize="11.5" Foreground="{StaticResource TextSecondary}"
                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" TextWrapping="NoWrap"
-                             Margin="24,0,12,8" VerticalContentAlignment="Top" TextChanged="LogBox_TextChanged"/>
+                             Margin="20,0,12,4" Padding="4,0" VerticalContentAlignment="Top" TextChanged="LogBox_TextChanged"/>
                 </DockPanel>
             </Border>
 
             <!-- Строка состояния -->
             <Border Grid.Row="3" Height="32" Background="{StaticResource SidebarBg}" BorderBrush="{StaticResource Divider}" BorderThickness="0,1,0,0">
-                <Grid Margin="32,0,10,0">
+                <Grid Margin="24,0,10,0">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto" MaxWidth="220"/>
                         <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto" MaxWidth="320"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ToolTip="Perforce connection of this project">
+                    <DockPanel VerticalAlignment="Center" ToolTip="{Binding ConnectionText}">
                         <Ellipse Width="7" Height="7" Fill="{Binding Selected.StateBrush}" Margin="0,1,8,0"/>
-                        <TextBlock Text="{Binding ConnectionText}" FontSize="11.5" Foreground="{StaticResource TextMuted}"/>
-                    </StackPanel>
+                        <TextBlock Text="{Binding ConnectionText}" FontSize="11.5" TextTrimming="CharacterEllipsis" Foreground="{StaticResource TextMuted}"/>
+                    </DockPanel>
                     <TextBlock Grid.Column="1" Text="{Binding LastOutputLine}" FontSize="11.5" Foreground="{StaticResource TextMuted}"
-                               Margin="24,0,12,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0"
+                               Margin="24,0,12,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding LastOutputLine}"/>
+                    <DockPanel Grid.Column="2" VerticalAlignment="Center" Margin="0,0,10,0"
                                 Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}">
-                        <TextBlock Text="{Binding BusyText}" FontSize="11.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
-                        <Button Style="{StaticResource GhostButton}" Content="Cancel" Command="{Binding CancelOperationCommand}" Padding="8,2" MinHeight="0"
+                        <Button DockPanel.Dock="Right" Style="{StaticResource GhostButton}" Content="Cancel" Command="{Binding CancelOperationCommand}" Padding="8,2" MinHeight="0"
                                 Margin="8,0,0,0" FontSize="11.5" Visibility="{Binding CanCancel, Converter={StaticResource BoolToVis}}"/>
-                    </StackPanel>
+                        <TextBlock Text="{Binding BusyText}" TextTrimming="CharacterEllipsis" ToolTip="{Binding BusyText}" FontSize="11.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                    </DockPanel>
                     <Button Grid.Column="3" Style="{StaticResource GhostButton}" Command="{Binding ToggleLogCommand}" Padding="8,2" MinHeight="0"
-                            ToolTip="Show or hide the activity log (Ctrl+L)">
+                            ToolTip="Show or hide the operation log (Ctrl+L)">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE9D9;" Style="{StaticResource Glyph}" FontSize="12" Margin="0,1,7,0"/>
-                            <TextBlock Text="Activity" FontSize="11.5"/>
+                            <TextBlock Text="Operation log" FontSize="11.5"/>
                         </StackPanel>
                     </Button>
                 </Grid>

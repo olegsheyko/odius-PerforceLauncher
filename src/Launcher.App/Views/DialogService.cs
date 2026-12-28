@@ -245,7 +245,7 @@ public sealed class DialogService : IDialogService
         var translate = new Button
         {
             Padding = new Thickness(12, 6, 14, 6),
-            ToolTip = "Translate the description from Russian to English (sends the text to Google Translate)",
+            ToolTip = "Send the description to Google Translate for English translation. If unavailable, MyMemory is used.",
             Content = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -262,7 +262,7 @@ public sealed class DialogService : IDialogService
 
         var note = new TextBlock { Foreground = (Brush)Application.Current.FindResource("TextMuted"), FontSize = 12, TextWrapping = TextWrapping.Wrap,
             MaxWidth = 480, Margin = new Thickness(0, -4, 0, 10), Visibility = Visibility.Collapsed,
-            Text = $"Russian text will be translated to English when you press {okText}." };
+            Text = $"Pressing {okText} sends this description to Google Translate for English translation. If unavailable, MyMemory is used." };
 
         var panel = new StackPanel { Margin = new Thickness(16), Children = { new TextBlock { Text = caption, TextWrapping = TextWrapping.Wrap, MaxWidth = 480 }, box, note, status, bar } };
         var win = new Window
@@ -456,9 +456,15 @@ public sealed class DialogService : IDialogService
             LabelsViewModel v => new LabelsWindow(v),
             CleanupViewModel v => new CleanupWindow(v),
             BuildIssuesViewModel v => new BuildIssuesWindow(v),
+            SyncIssueViewModel v => new SyncIssueWindow(v),
+            ReviewPrompt v => new ReviewWindow(v),
+            WorkspaceCheckViewModel v => new WorkspaceCheckWindow(v),
             _ => throw new ArgumentException("Unknown tool window: " + viewModel.GetType().Name),
         };
-        if (Owner is { IsVisible: true } owner) win.Owner = owner;
+        if (viewModel is ReviewPrompt && Application.Current.Windows.OfType<Window>().FirstOrDefault(w =>
+                w.IsActive && w is WorkspaceCheckWindow or CleanupWindow) is { } check)
+            win.Owner = check;
+        else if (Owner is { IsVisible: true } owner) win.Owner = owner;
         else win.WindowStartupLocation = WindowStartupLocation.CenterScreen;
         // Окно очистки считает размеры в фоне после показа.
         if (viewModel is CleanupViewModel cleanup) win.Loaded += async (_, _) => await cleanup.ScanAsync();

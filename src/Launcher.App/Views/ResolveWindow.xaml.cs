@@ -9,5 +9,6 @@ public partial class ResolveWindow : Window
     {
         InitializeComponent();
         DataContext = vm;
+        Closing += (_, e) => e.Cancel = vm.IsBusy;
     }
 }

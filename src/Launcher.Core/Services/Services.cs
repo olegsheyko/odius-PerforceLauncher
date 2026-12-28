@@ -138,7 +138,7 @@ public sealed class ChangeWatcher : IDisposable
             {
                 Checked?.Invoke(this, result);
                 var st = result.Status;
-                if (st is { IsBehind: true } && profile.NotificationsEnabled &&
+                if (st is { IsBehind: true, NewChanges.Count: > 0 } && profile.NotificationsEnabled &&
                     (!_lastNotified.TryGetValue(profile.Id, out var last) || st.LatestChange > last))
                 {
                     _lastNotified[profile.Id] = st.LatestChange;

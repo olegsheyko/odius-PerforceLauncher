@@ -7,14 +7,14 @@
         <DockPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
             <Button DockPanel.Dock="Right" Content="Close" IsCancel="True" Padding="18,6"/>
             <Button DockPanel.Dock="Right" Content="Sync Workspace to This Label…" Command="{Binding SyncCommand}" Style="{StaticResource PrimaryButton}" Padding="16,6" Margin="0,0,8,0"
-                    ToolTip="Make your workspace match the depot as of this label. Files you have opened are not touched."/>
+                    ToolTip="Review estimated additions, updates and removals before syncing."/>
             <Button Content="Reload" Command="{Binding ReloadCommand}" HorizontalAlignment="Left"/>
         </DockPanel>
 
         <StackPanel DockPanel.Dock="Top" Margin="0,0,0,10">
             <TextBlock Text="Labels" FontSize="18" FontWeight="SemiBold" FontFamily="{StaticResource DisplayFont}"/>
             <TextBlock Margin="0,4,0,8" TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}"
-                       Text="Labels mark known states of the project: releases, stable builds, milestones. Pick one to roll your workspace back to it."/>
+                       Text="This list includes labels from other projects on the server. Syncing to a partial label can remove tracked files from your workspace."/>
             <TextBox Text="{Binding Filter, UpdateSourceTrigger=PropertyChanged}" Padding="10,6" ToolTip="Filter by name, owner or description"/>
             <TextBlock Text="{Binding Error}" Foreground="{StaticResource Danger}" TextWrapping="Wrap" Margin="0,6,0,0"
                        Visibility="{Binding Error, Converter={StaticResource HasValueToVis}}"/>

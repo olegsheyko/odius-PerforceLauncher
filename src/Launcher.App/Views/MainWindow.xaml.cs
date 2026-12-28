@@ -21,11 +21,24 @@ public partial class MainWindow : Window
 
     public MainWindow(MainViewModel vm, AppSettings settings, SettingsStore store)
     {
-        InitializeComponent();
-        DataContext = vm;
         _vm = vm;
         _settings = settings;
         _store = store;
+
+        InitializeComponent();
+        DataContext = vm;
+
+        RootGrid.SizeChanged += (_, e) => LogPanel.Height = Math.Clamp(e.NewSize.Height * 0.2 - 40, 88, 160);
+        vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(MainViewModel.Selected))
+            {
+                _showFoldedMap = false;
+                HeaderScroll.ScrollToTop();
+            }
+            if (e.PropertyName is nameof(MainViewModel.Selected) or nameof(MainViewModel.ShowActivity))
+                UpdateActivityLayout();
+        };
 
         // Pending-файлы группируются по changelist'ам (порядок групп = порядок элементов).
         CollectionViewSource.GetDefaultView(vm.PendingFiles).GroupDescriptions.Add(new PropertyGroupDescription(nameof(PendingFileViewModel.Header)));
@@ -102,12 +115,77 @@ public partial class MainWindow : Window
         try { _store.Save(_settings); } catch { /* не критично */ }
     }
 
+    // ---------- компоновка ----------
+
+    private void ProjectArea_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        // Резерв для вкладок, панели действий, заголовка CL и хотя бы одной строки файла.
+        HeaderScroll.MaxHeight = Math.Max(0, e.NewSize.Height - 282);
+        var compact = e.NewSize.Height < 560;
+        ProjectAvatar.Width = ProjectAvatar.Height = compact ? 38 : 54;
+        ProjectName.FontSize = compact ? 18 : 26;
+        ProjectTitle.MaxWidth = compact ? 270 : double.PositiveInfinity;
+        DockPanel.SetDock(ProjectTitle, compact ? Dock.Left : Dock.Top);
+        WorkspaceLine.Margin = compact ? new Thickness(12, 0, 0, 0) : new Thickness(-6, 4, 0, 0);
+        StatusCard.Margin = LaunchActions.Margin = new Thickness(0, compact ? 8 : 16, 0, 0);
+        StatusBody.Margin = compact ? new Thickness(12, 6, 12, 6) : new Thickness(18, 14, 18, 14);
+        ActionButtons.MinHeight = compact ? 42 : 54;
+        LaunchButton.MinWidth = e.NewSize.Width < 850 ? 168 : 218;
+        UpdateActivityLayout();
+    }
+
+    private void StatusCard_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!e.WidthChanged) return;
+        var narrow = e.NewSize.Width < 900;
+        DockPanel.SetDock(Summary, narrow ? Dock.Bottom : Dock.Right);
+        Summary.BorderThickness = narrow ? new Thickness(0, 1, 0, 0) : new Thickness(1, 0, 0, 0);
+    }
+
+    private void PendingPanel_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        var narrow = e.NewSize.Width < 925;
+        PendingExtra.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+        PendingMore.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
+        PendingAlerts.MaxHeight = Math.Max(44, e.NewSize.Height - 162);
+    }
+
+    private bool _autoFoldMap;
+    private bool _showFoldedMap;
+
+    private void ProjectOverview_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateActivityLayout();
+
+    private void UpdateActivityLayout()
+    {
+        // Учитываем реальную высоту подсказок и кнопок. Автосворачивание не меняет ShowActivity.
+        var fold = ProjectOverview.ActualHeight + 164 > HeaderScroll.MaxHeight;
+        if (_autoFoldMap != fold) _showFoldedMap = false;
+        _autoFoldMap = fold;
+        var expanded = _vm.ShowActivity && (!fold || _showFoldedMap);
+        var inCaption = ProjectOverview.ActualHeight + 54 > HeaderScroll.MaxHeight;
+        CompactActivityButton.Visibility = inCaption && _vm.HasSelection ? Visibility.Visible : Visibility.Collapsed;
+        ActivityCard.Visibility = inCaption && !expanded ? Visibility.Collapsed : Visibility.Visible;
+        ActivityBody.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        ActivityToggle.Content = expanded ? "\uE70E" : "\uE70D";
+    }
+
+    private void ActivityToggle_Click(object sender, RoutedEventArgs e)
+    {
+        var command = _vm.ToggleActivityCommand;
+        if (!command.CanExecute(null)) return;
+        if (_autoFoldMap) _showFoldedMap = ActivityBody.Visibility != Visibility.Visible;
+        if (!_autoFoldMap || !_vm.ShowActivity) command.Execute(null);
+        UpdateActivityLayout();
+        if (ActivityBody.Visibility == Visibility.Visible) HeaderScroll.ScrollToEnd();
+        else HeaderScroll.ScrollToTop();
+    }
+
     // ---------- меню и списки ----------
 
     private void MoreButton_Click(object sender, RoutedEventArgs e)
     {
-        if (MoreButton.ContextMenu is not { } menu) return;
-        menu.PlacementTarget = MoreButton;
+        if (sender is not Button { ContextMenu: { } menu } button) return;
+        menu.PlacementTarget = button;
         menu.Placement = PlacementMode.Bottom;
         menu.IsOpen = true;
     }
@@ -140,9 +218,7 @@ public partial class MainWindow : Window
         var menu = new ContextMenu { PlacementTarget = button, Placement = PlacementMode.Bottom };
         void Add(string text, System.Windows.Input.ICommand command, bool enabled = true)
         {
-            var item = new MenuItem { Header = text, IsEnabled = enabled };
-            item.Click += (_, _) => command.Execute(header.Id);
-            menu.Items.Add(item);
+            menu.Items.Add(new MenuItem { Header = text, IsEnabled = enabled, Command = command, CommandParameter = header.Id });
         }
         if (header.CanSubmit) Add("Submit…", _vm.SubmitChangelistCommand);
         if (!header.IsDefault) Add("Edit Description…", _vm.EditChangelistCommand);
@@ -152,9 +228,7 @@ public partial class MainWindow : Window
         {
             Add("Delete Changelist", _vm.DeleteChangelistByIdCommand, enabled: header.FileCount == 0);
             menu.Items.Add(new Separator());
-            var copy = new MenuItem { Header = "Copy CL Number" };
-            copy.Click += (_, _) => _vm.CopyCommand.Execute(header.Id.ToString());
-            menu.Items.Add(copy);
+            menu.Items.Add(new MenuItem { Header = "Copy CL Number", Command = _vm.CopyCommand, CommandParameter = header.Id.ToString() });
         }
         menu.IsOpen = true;
     }
@@ -165,6 +239,7 @@ public partial class MainWindow : Window
     /// <summary>Меню «Move To»: default, существующие pending CL и «New changelist...».</summary>
     private void MoveButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!_vm.CanMoveFiles) return;
         var files = _vm.MoveSource();
         if (files.Count == 0) return;
         var menu = new ContextMenu { PlacementTarget = MoveButton, Placement = PlacementMode.Bottom };
@@ -176,15 +251,10 @@ public partial class MainWindow : Window
             if (from.Count == 1 && from[0] == cl.Id) continue;   // файлы уже там
             var first = cl.Description.Split('\n')[0].Trim();
             var header = cl.IsDefault ? "Default changelist" : $"CL {cl.Id}: {first}";
-            var id = cl.Id;
-            var item = new MenuItem { Header = header.Replace("_", "__") };
-            item.Click += (_, _) => _vm.MoveToCommand.Execute(id);
-            menu.Items.Add(item);
+            menu.Items.Add(new MenuItem { Header = header.Replace("_", "__"), Command = _vm.MoveToCommand, CommandParameter = cl.Id });
         }
         menu.Items.Add(new Separator());
-        var create = new MenuItem { Header = "New Changelist…" };
-        create.Click += (_, _) => _vm.MoveToCommand.Execute(-1L);
-        menu.Items.Add(create);
+        menu.Items.Add(new MenuItem { Header = "New Changelist…", Command = _vm.MoveToCommand, CommandParameter = -1L });
         menu.IsOpen = true;
     }
 
@@ -196,6 +266,12 @@ public partial class MainWindow : Window
         {
             e.Cancel = true;
             Hide();
+            return;
+        }
+        if (_vm.IsBusy)
+        {
+            e.Cancel = true;
+            _vm.NotifyBusyOnExit();
             return;
         }
         base.OnClosing(e);

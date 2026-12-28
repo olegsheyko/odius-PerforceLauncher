@@ -49,6 +49,8 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly INotifier _notifier;
 
     private ProfileViewModel? _selected;
+    private int _selectionVersion;
+    private int _pendingVersion;
     private string _output = "";
 
     public ObservableCollection<ProfileViewModel> Profiles { get; } = new();
@@ -66,7 +68,16 @@ public sealed partial class MainViewModel : ObservableObject
     private string _busyText = "";
     private string _lastOutputLine = "";
 
-    public bool IsBusy { get => _isBusy; private set => Set(ref _isBusy, value); }
+    public bool IsBusy
+    {
+        get => _isBusy;
+        private set
+        {
+            if (!Set(ref _isBusy, value)) return;
+            OnPropertyChanged(nameof(CanMoveFiles));
+            CommandManager.InvalidateRequerySuggested();
+        }
+    }
     public bool CanCancel { get => _canCancel; private set => Set(ref _canCancel, value); }
     public string BusyText { get => _busyText; private set => Set(ref _busyText, value); }
     public bool IsLogOpen { get => _isLogOpen; set => Set(ref _isLogOpen, value); }
@@ -84,6 +95,7 @@ public sealed partial class MainViewModel : ObservableObject
     public string HintActionText { get => _hintActionText; private set => Set(ref _hintActionText, value); }
     /// <summary>Подсказка «нужно собрать» — отдельный акцент в баннере.</summary>
     public bool HintIsBuild => _hintKey.StartsWith("build:");
+    public bool HintIsResolve => _hintKey.StartsWith("resolve:");
 
     // Подсказка после Get Latest «изменились build-файлы» живёт, пока её не закрыли или не выполнили (по профилю).
     private (Guid ProfileId, string Key, string Text)? _syncHint;
@@ -139,6 +151,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             var (user, server) = await _vcs.GetConnectionInfoAsync(vm.Model);
             var m = vm.Model;
+            if (!Profiles.Contains(vm)) return;
             _connections[m.Id] = $"{(string.IsNullOrWhiteSpace(m.P4User) ? user : m.P4User)} @ {(string.IsNullOrWhiteSpace(m.P4Port) ? server : m.P4Port)}";
             if (vm == Selected) OnPropertyChanged(nameof(ConnectionText));
         }
@@ -162,6 +175,7 @@ public sealed partial class MainViewModel : ObservableObject
     public ICommand RefreshCommand { get; }
     public ICommand RefreshAllCommand { get; }
     public ICommand SyncCommand { get; }
+    public ICommand ReviewSyncCommand { get; }
     public ICommand SwitchWorkspaceCommand { get; }
     public ICommand LoginCommand { get; }
     public ICommand SettingsCommand { get; }
@@ -203,7 +217,7 @@ public sealed partial class MainViewModel : ObservableObject
         var files = SelectedFilesOnly();
         return files.Count > 0 ? files : ResolveTargetChangelist()?.Files ?? Array.Empty<OpenedFile>();
     }
-    public bool CanMoveFiles => MoveSource().Count > 0;
+    public bool CanMoveFiles => !IsBusy && MoveSource().Count > 0;
 
     // Выбранный changelist: клик по заголовку или по его файлу.
     private long? _selectedChangelistId;
@@ -313,20 +327,25 @@ public sealed partial class MainViewModel : ObservableObject
         InitTools();
         ToggleActivityCommand = new RelayCommand(_ => ShowActivity = !ShowActivity);
         RefreshActivityCommand = new AsyncRelayCommand(_ => LoadActivityAsync(force: true), _ => Selected != null && !Activity.IsBusy);
-        ResolveCommand = new AsyncRelayCommand(_ => OpenResolveAsync(), _ => Selected != null && !IsBusy);
+        ResolveCommand = WorkspaceCommand("Resolving files…", _ => OpenResolveAsync());
         RefreshCheckoutsCommand = new AsyncRelayCommand(_ => LoadCheckoutsAsync(), _ => Selected != null && !CheckoutBusy);
         ExpandAllCheckoutsCommand = new RelayCommand(_ => SetAllCheckoutsExpanded(true));
         CollapseAllCheckoutsCommand = new RelayCommand(_ => SetAllCheckoutsExpanded(false));
         RefreshHistoryCommand = new AsyncRelayCommand(_ => LoadHistoryAsync(reset: true), _ => Selected != null);
         LoadMoreHistoryCommand = new AsyncRelayCommand(_ => LoadHistoryAsync(reset: false), _ => Selected != null && HistoryHasMore);
 
-        foreach (var p in settings.Profiles) Profiles.Add(new ProfileViewModel(p));
+        foreach (var p in settings.Profiles) Profiles.Add(CreateProfileModel(p));
         Selected = Profiles.FirstOrDefault(p => p.Model.Id == settings.SelectedProfileId) ?? Profiles.FirstOrDefault();
 
         _watcher.Checked += (_, r) =>
         {
             var pvm = Find(r.Profile);
             pvm?.Apply(r);
+            if (r.Status != null && pvm?.PendingVerification is { } pending)
+            {
+                pvm.PendingVerification = null;
+                _ = VerifyInterruptedSyncAsync(pvm, pending);
+            }
             // Новая синхронизация/коммиты сдвигают границу «уже у вас» в истории.
             if (pvm != null && pvm == Selected && r.Status != null)
             {
@@ -338,41 +357,47 @@ public sealed partial class MainViewModel : ObservableObject
         };
         _watcher.NewChangesFound += OnNewChanges;
 
-        AddProfileCommand = new RelayCommand(_ => AddProfile());
-        EditProfileCommand = new RelayCommand(_ => EditProfile(), _ => Selected != null);
-        RemoveProfileCommand = new RelayCommand(_ => RemoveProfile(), _ => Selected != null);
-        RefreshCommand = new AsyncRelayCommand(_ => CheckAsync(Selected), _ => Selected != null);
-        RefreshAllCommand = new AsyncRelayCommand(_ => CheckAllAsync());
-        SyncCommand = new AsyncRelayCommand(_ => SyncAsync(), _ => Selected != null);
-        SwitchWorkspaceCommand = new AsyncRelayCommand(_ => SwitchWorkspaceAsync(), _ => Selected != null);
-        LoginCommand = new AsyncRelayCommand(_ => LoginAsync(), _ => Selected != null);
+        AddProfileCommand = new RelayCommand(_ => AddProfile(), _ => !IsBusy);
+        EditProfileCommand = new RelayCommand(_ => EditProfile(), _ => Selected != null && !IsBusy);
+        RemoveProfileCommand = new RelayCommand(_ => RemoveProfile(), _ => Selected != null && !IsBusy);
+        RefreshCommand = new AsyncRelayCommand(_ => CheckAsync(Selected), _ => Selected != null && !IsBusy);
+        RefreshAllCommand = new AsyncRelayCommand(_ => CheckAllAsync(), _ => !IsBusy);
+        SyncCommand = new AsyncRelayCommand(_ => SyncAsync(Selected!), _ => Selected != null && !IsBusy);
+        ReviewSyncCommand = new AsyncRelayCommand(async _ =>
+        {
+            if (Selected is { SyncIssue: { } issue } vm && await RequestRetryAsync(issue))
+                await SyncAsync(vm, issue.ChangeId, issue.Label);
+        }, _ => Selected?.HasSyncIssue == true && !IsBusy);
+        SwitchWorkspaceCommand = WorkspaceCommand("Switching workspace…", _ => SwitchWorkspaceAsync());
+        LoginCommand = WorkspaceCommand("Signing in…", _ => LoginAsync());
         SettingsCommand = new RelayCommand(_ =>
         {
             if (!_dialogs.EditSettings(_settings)) return;
             _store.Save(_settings);
             ApplyAutostart();
-        });
+        }, _ => !IsBusy);
 
-        RefreshPendingCommand = new AsyncRelayCommand(_ => RefreshPendingAsync(), _ => Selected != null);
-        ReconcileCommand = new AsyncRelayCommand(_ => ReconcileAsync(), _ => Selected != null);
-        NewChangelistCommand = new AsyncRelayCommand(_ => NewChangelistAsync(), _ => Selected != null);
-        MoveToCommand = new AsyncRelayCommand(MoveToAsync, _ => CanMoveFiles);
-        RevertCommand = new AsyncRelayCommand(_ => RevertAsync(), _ => SelectedFilesOnly().Count > 0);
-        SubmitCommand = new AsyncRelayCommand(_ => SubmitAsync(), _ => Selected != null && ResolveTargetChangelist() != null);
-        EditDescriptionCommand = new AsyncRelayCommand(_ => EditDescriptionAsync(), _ => ResolveTargetChangelist() is { IsDefault: false });
-        DeleteChangelistCommand = new AsyncRelayCommand(_ => DeleteChangelistAsync(), _ => ResolveTargetChangelist() is { IsDefault: false, Files.Count: 0 });
+        RefreshPendingCommand = new AsyncRelayCommand(_ => RefreshPendingAsync(), _ => Selected != null && !IsBusy);
+        ReconcileCommand = new AsyncRelayCommand(_ => ReconcileAsync(), _ => Selected != null && !IsBusy);
+        NewChangelistCommand = WorkspaceCommand("Creating changelist…", _ => NewChangelistAsync());
+        MoveToCommand = WorkspaceCommand("Moving files…", MoveToAsync, _ => CanMoveFiles);
+        RevertCommand = WorkspaceCommand("Reverting files…", _ => RevertAsync(), _ => SelectedFilesOnly().Count > 0);
+        SubmitCommand = WorkspaceCommand("Checking changelist…", _ => SubmitAsync(), _ => ResolveTargetChangelist()?.CanSubmit == true);
+        EditDescriptionCommand = WorkspaceCommand("Editing changelist…", _ => EditDescriptionAsync(), _ => ResolveTargetChangelist() is { IsDefault: false });
+        DeleteChangelistCommand = WorkspaceCommand("Deleting changelist…", _ => DeleteChangelistAsync(), _ => ResolveTargetChangelist() is { IsDefault: false, Files.Count: 0 });
         // Действия из заголовка changelist'а: параметр — его Id.
-        SubmitChangelistCommand = new AsyncRelayCommand(p => SubmitAsync(Convert.ToInt64(p)), p => p != null && !IsBusy);
-        RevertChangelistCommand = new AsyncRelayCommand(p => RevertChangelistAsync(Convert.ToInt64(p)), p => p != null);
-        EditChangelistCommand = new AsyncRelayCommand(p => EditDescriptionAsync(Convert.ToInt64(p)), p => p != null);
-        DeleteChangelistByIdCommand = new AsyncRelayCommand(p => DeleteChangelistAsync(Convert.ToInt64(p)), p => p != null);
+        SubmitChangelistCommand = WorkspaceCommand("Checking changelist…", p => SubmitAsync(Convert.ToInt64(p)),
+            p => p is long id && _changelists.Any(c => c.Id == id && c.CanSubmit));
+        RevertChangelistCommand = WorkspaceCommand("Reverting files…", p => RevertChangelistAsync(Convert.ToInt64(p)), p => p != null);
+        EditChangelistCommand = WorkspaceCommand("Editing changelist…", p => EditDescriptionAsync(Convert.ToInt64(p)), p => p != null);
+        DeleteChangelistByIdCommand = WorkspaceCommand("Deleting changelist…", p => DeleteChangelistAsync(Convert.ToInt64(p)), p => p != null);
 
         CancelOperationCommand = new RelayCommand(_ => _opCts?.Cancel(), _ => CanCancel);
         ToggleLogCommand = new RelayCommand(_ => IsLogOpen = !IsLogOpen);
         LaunchPrimaryCommand = new RelayCommand(_ =>
         {
-            if (PrimaryAction?.Command is { } c && c.CanExecute(null)) c.Execute(null);
-        });
+            PrimaryAction?.Command.Execute(null);
+        }, _ => !IsBusy && PrimaryAction?.Command.CanExecute(null) == true);
         RevealCommand = new RelayCommand(p => { if (p is string path && path.Length > 0) ShellHelper.Reveal(path); });
         CopyCommand = new RelayCommand(p => CopyToClipboard(p?.ToString()));
         SyncToChangeCommand = new AsyncRelayCommand(p => SyncToChangeAsync(p as HistoryEntry), p => p is HistoryEntry && !IsBusy);
@@ -394,15 +419,21 @@ public sealed partial class MainViewModel : ObservableObject
         set
         {
             if (!Set(ref _selected, value)) return;
+            ++_selectionVersion;
             _settings.SelectedProfileId = value?.Model.Id;
             RebuildActions();
             OnPropertyChanged(nameof(HasSelection));
             ClearPending();
-            _ = RefreshPendingAsync();
+            _historyBusy = false;
             ClearHistory();
+            CheckoutBusy = false;
             ClearCheckouts();
+            _checkoutMe = "";
             _checkoutExpanded.Clear();
+            SharedText = "";
+            Activity.IsBusy = false;
             Activity.Clear();
+            _ = RefreshPendingAsync();
             if (value != null) _ = LoadActivityAsync(force: true);
             if (_historyTabActive) EnsureHistoryLoaded();
             if (_checkoutTabActive) EnsureCheckoutsFresh();
@@ -422,9 +453,15 @@ public sealed partial class MainViewModel : ObservableObject
         private set => Set(ref _output, value);
     }
 
-    public void SelectProfile(Guid id) => Selected = Profiles.FirstOrDefault(p => p.Model.Id == id) ?? Selected;
+    public void SelectProfile(Guid id)
+    {
+        if (!IsBusy) Selected = Profiles.FirstOrDefault(p => p.Model.Id == id) ?? Selected;
+    }
 
     public Task CheckAllAsync() => Task.WhenAll(Profiles.Select(p => CheckAsync(p)).ToArray());
+
+    public void NotifyBusyOnExit() => _notifier.Notify("Operation in progress",
+        $"Wait for the current operation to finish before exiting. {BusyText}");
 
     // ---------- profile management ----------
 
@@ -433,7 +470,7 @@ public sealed partial class MainViewModel : ObservableObject
         var created = _dialogs.EditProfile(null);
         if (created == null) return;
         _settings.Profiles.Add(created);
-        var vm = new ProfileViewModel(created);
+        var vm = CreateProfileModel(created);
         Profiles.Add(vm);
         Selected = vm;
         _store.Save(_settings);
@@ -442,23 +479,36 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void EditProfile()
     {
-        if (Selected == null) return;
-        var edited = _dialogs.EditProfile(Selected.Model);
-        if (edited == null) return;
+        var current = Selected;
+        if (current == null) return;
+        var edited = _dialogs.EditProfile(current.Model);
+        if (edited == null || Selected != current || IsBusy) return;
 
-        var idx = _settings.Profiles.IndexOf(Selected.Model);
-        var vm = new ProfileViewModel(edited);
+        _ = CheckAsync(ReplaceProfile(current, edited));
+    }
+
+    private ProfileViewModel ReplaceProfile(ProfileViewModel old, ProjectProfile edited)
+    {
+        var idx = _settings.Profiles.IndexOf(old.Model);
+        var vm = CreateProfileModel(edited);
+        _connections.Remove(old.Model.Id);
+        _codeSyncedAt.Remove(old.Model.Id);
+        _notifiedShared.RemoveWhere(key => key.StartsWith(old.Model.Id + "|", StringComparison.Ordinal));
+        _dismissedHints.RemoveWhere(key => key.Contains(old.Model.Id.ToString()));
+        if (_syncHint?.ProfileId == old.Model.Id) _syncHint = null;
+        _watcher.ResetNotified(old.Model.Id);
         _settings.Profiles[idx] = edited;
         Profiles[idx] = vm;
         Selected = vm;
         _store.Save(_settings);
-        _ = CheckAsync(vm);
+        return vm;
     }
 
     private void RemoveProfile()
     {
-        if (Selected == null || !_dialogs.Confirm($"Remove '{Selected.Name}' from the launcher?\n\nOnly the launcher entry is removed. The Perforce workspace and your files are not touched.")) return;
         var vm = Selected;
+        if (vm == null || !_dialogs.Confirm($"Remove '{vm.Name}' from the launcher?\n\nOnly the launcher entry is removed. The Perforce workspace and your files are not touched.")) return;
+        if (Selected != vm || IsBusy) return;
         _settings.Profiles.Remove(vm.Model);
         Profiles.Remove(vm);
         Selected = Profiles.FirstOrDefault();
@@ -478,7 +528,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             var action = a;
             var vm = new ActionViewModel(action,
-                new AsyncRelayCommand(_ => RunActionAsync(action, profile), _ => action.CanExecute(profile)), profile);
+                new AsyncRelayCommand(_ => RunActionAsync(action, profile), _ => !IsBusy && Selected?.Model == profile && action.CanExecute(profile)), profile);
             Actions.Add(vm);
             if (vm.IsPrimary) PrimaryAction = vm;
             else if (action.Id != "folder") SecondaryActions.Add(vm);   // «Show in Explorer» живёт в меню проекта
@@ -511,78 +561,215 @@ public sealed partial class MainViewModel : ObservableObject
         new(@"\.(cpp|h|hpp|inl|c|cc|cs|ispc)#\d+ - (added|updating|deleted|replacing)",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
-    private async Task SyncAsync()
+    private static string SyncTarget(long? changeId, string? label) =>
+        changeId.HasValue ? $"CL {changeId}" : label != null ? $"label {label}" : "Get Latest";
+
+    private ProfileViewModel CreateProfileModel(ProjectProfile profile)
     {
-        var vm = Selected!;
-        if (EditorRunning() && !_dialogs.Confirm("Unreal Editor is running. Getting latest may fail on files the editor has locked.\n\nContinue?")) return;
-
-        var changedBuildFiles = new List<string>();
-        IReadOnlyList<string> writable = Array.Empty<string>();
-        await RunBusyAsync("Getting latest…", cancellable: true, async ct =>
+        var vm = new ProfileViewModel(profile);
+        if (profile.UnfinishedSyncs.FirstOrDefault(x => x.Matches(profile)) is { } pending)
         {
-            Output = "";
-            AppendOutput($"> p4 sync ({vm.Subtitle})");
-            var progress = new Progress<string>(line =>
-            {
-                AppendOutput(line);
-                if (BuildFileRx.Match(line) is { Success: true } m) changedBuildFiles.Add(m.Groups["name"].Value);
-                if (CodeFileRx.IsMatch(line)) _codeSyncedAt[vm.Model.Id] = DateTime.Now;
-            });
-            var result = await _vcs.SyncAsync(vm.Model, progress, ct);
-            writable = result.WritableNotUpdated;
-            AppendOutput(writable.Count == 0 ? "Get latest finished." : $"Get latest finished, {writable.Count} writable file(s) not updated.");
-        });
-        if (writable.Count > 0) await ResolveWritableFilesAsync(vm, writable, changeId: null);
-        _watcher.ResetNotified(vm.Model.Id);
-
-        if (changedBuildFiles.Count > 0)
-        {
-            var names = string.Join(", ", changedBuildFiles.Distinct().Take(3)) + (changedBuildFiles.Distinct().Count() > 3 ? "…" : "");
-            _syncHint = (vm.Model.Id, $"sync:{DateTime.Now.Ticks}", $"Build files changed ({names}). Regenerate project files so your IDE picks them up.");
+            vm.PendingVerification = pending;
+            vm.SyncIssue = InterruptedIssue(vm, pending, null);
         }
-        await CheckAsync(vm);
-        await RefreshPendingAsync();
-        if (vm == Selected && HasUnresolved) AppendOutput($"{UnresolvedText}: press Resolve… to choose what to keep.");
-        await UpdateBuildStateAsync(force: true);
-        if (vm == Selected && NeedsBuild) AppendOutput($"C++ code changed: {BuildState.Summary}. Press Build Project so Unreal runs the new code.");
+        return vm;
+    }
+
+    private SyncIssueViewModel InterruptedIssue(ProfileViewModel vm, PendingSync pending, IReadOnlyList<string>? files) =>
+        new($"{vm.Name} / {vm.Subtitle} / {SyncTarget(pending.ChangeId, pending.Label)}", pending.ChangeId, pending.Label,
+            new SyncResult([], "The last sync did not finish successfully. Retry to finish syncing the same target.", files), CopyToClipboard);
+
+    private async Task VerifyInterruptedSyncAsync(ProfileViewModel vm, PendingSync pending)
+    {
+        try
+        {
+            var files = await _vcs.PreviewSyncAsync(vm.Model, pending.ChangeId, pending.Label);
+            // За время проверки могли сменить клиент или начать новый sync на ту же цель.
+            if (!Profiles.Contains(vm) || !vm.Model.UnfinishedSyncs.Any(x => ReferenceEquals(x, pending))) return;
+            if (files is { Count: 0 }) FinishSync(vm);
+            else vm.SyncIssue = InterruptedIssue(vm, pending, files);
+        }
+        catch (Exception ex) { AppendOutput($"{vm.Name}: could not verify the previous sync. {ex.Message}"); }
+    }
+
+    private void RememberSync(ProfileViewModel vm, long? changeId, string? label)
+    {
+        var p = vm.Model;
+        var previous = p.UnfinishedSyncs;
+        p.UnfinishedSyncs = previous.Where(x => !x.Matches(p)).ToList();
+        p.UnfinishedSyncs.Add(new(p.P4Port, p.P4User, p.P4Client, p.DepotScope, changeId, label));
+        try { _store.Save(_settings); }
+        catch { p.UnfinishedSyncs = previous; throw; }
+        vm.PendingVerification = null;
+    }
+
+    private void FinishSync(ProfileViewModel vm)
+    {
+        vm.SyncIssue = null;
+        vm.PendingVerification = null;
+        if (vm.Model.UnfinishedSyncs.RemoveAll(x => x.Matches(vm.Model)) == 0) return;
+        try { _store.Save(_settings); }
+        catch (Exception ex) { AppendOutput($"Could not save the sync status. It will be checked again on startup. {ex.Message}"); }
+    }
+
+    private async Task<bool> RequestRetryAsync(SyncIssueViewModel issue)
+    {
+        issue.RetryRequested = false;
+        issue.CheckRequested = false;
+        _dialogs.ShowDialog(issue);
+        if (issue.CheckRequested && Selected?.SyncIssue == issue) await ShowWorkspaceCheckAsync();
+        return issue.RetryRequested;
+    }
+
+    private async Task SyncAsync(ProfileViewModel vm, long? changeId = null, string? label = null)
+    {
+        if (vm != Selected || IsBusy) return;
+        if (EditorRunning() && !_dialogs.Confirm("Unreal Editor is running and may lock files. Continue?")) return;
+
+        var target = SyncTarget(changeId, label);
+        var latest = changeId == null && label == null;
+        var workspace = vm.Model.P4Client;
+        while (Selected == vm && workspace == vm.Model.P4Client && !IsBusy)
+        {
+            var changedBuildFiles = new HashSet<string>();
+            SyncResult? result = null;
+            var keptLocal = false;
+            var started = false;
+            string? lockOwner = null;
+            try
+            {
+                await RunBusyAsync("Checking disk space…", cancellable: true, async ct =>
+                {
+                    Output = "";
+                    var space = await _vcs.GetSyncSpaceAsync(vm.Model, changeId, label, ct);
+                    ct.ThrowIfCancellationRequested();
+                    if (vm != Selected || vm.Model.P4Client != workspace) return;
+                    if (label != null && (!IsWindowShown() ||
+                        !ReviewPrompt.Label($"{vm.Name} / {workspace} / {target}", space).Ask(_dialogs)))
+                    {
+                        AppendOutput("Label sync cancelled. No files changed.");
+                        return;
+                    }
+                    if (space is { AvailableBytes: >= 0 } && space.RequiredBytes > space.AvailableBytes &&
+                        (!IsWindowShown() || !ReviewPrompt.Disk($"{vm.Name} / {target}", space).Ask(_dialogs)))
+                    {
+                        AppendOutput("Low disk space. Sync did not start.");
+                        return;
+                    }
+                    ct.ThrowIfCancellationRequested();
+                    RememberSync(vm, changeId, label);
+                    started = true;
+                    BusyText = latest ? "Getting latest…" : $"Syncing to {target}…";
+                    AppendOutput($"> p4 sync ({vm.Subtitle}, {target})");
+                    var progress = new Progress<string>(line =>
+                    {
+                        AppendOutput(line);
+                        if (BuildFileRx.Match(line) is { Success: true } m) changedBuildFiles.Add(m.Groups["name"].Value);
+                        if (CodeFileRx.IsMatch(line)) _codeSyncedAt[vm.Model.Id] = DateTime.Now;
+                    });
+                    result = changeId.HasValue ? await _vcs.SyncToChangeAsync(vm.Model, changeId.Value, progress, ct)
+                        : label != null ? await _vcs.SyncToLabelAsync(vm.Model, label, progress, ct)
+                        : await _vcs.SyncAsync(vm.Model, progress, ct);
+                    if (result.Error is { } error)
+                        lockOwner = await FileLockInfo.FindAsync(error, vm.Model.WorkspaceRoot);
+                    await Task.Yield(); // Дать Progress дописать последние строки.
+                });
+                if (!started) return;
+
+                // Принудительная замена доступна только для чистого clobber и поддерживаемой цели.
+                if (result is { Error: null, WritableNotUpdated.Count: > 0 } && label == null && vm == Selected && IsWindowShown())
+                {
+                    if (await ResolveWritableFilesAsync(vm, result.WritableNotUpdated, changeId))
+                        result = SyncResult.Clean;
+                    else keptLocal = true;
+                }
+            }
+            catch (Exception ex) when (ex is P4Exception or System.IO.IOException or UnauthorizedAccessException)
+            {
+                if (!started)
+                {
+                    _dialogs.Error($"Sync did not start. {ex.Message}");
+                    return;
+                }
+                AppendOutput(ex.Message);
+                result = new SyncResult(Array.Empty<string>(), ex.Message);
+            }
+
+            if (changedBuildFiles.Count > 0)
+            {
+                var names = string.Join(", ", changedBuildFiles.Take(3)) + (changedBuildFiles.Count > 3 ? "…" : "");
+                _syncHint = (vm.Model.Id, $"sync:{DateTime.Now.Ticks}", $"Build files changed ({names}). Regenerate project files so your IDE picks them up.");
+            }
+
+            if (result?.IsClean == true)
+            {
+                FinishSync(vm);
+                _watcher.ResetNotified(vm.Model.Id);
+                AppendOutput(latest ? "Get latest finished." : $"Workspace is now at {target}.");
+                break;
+            }
+
+            var issue = new SyncIssueViewModel($"{vm.Name} / {vm.Subtitle} / {target}", changeId, label, result, CopyToClipboard, lockOwner);
+            vm.SyncIssue = issue;
+            AppendOutput($"{issue.Title}. {issue.Summary}");
+            if (result == null || keptLocal) break;
+            if (vm != Selected || !IsWindowShown())
+            {
+                if (vm.Model.NotificationsEnabled) _notifier.Notify($"{vm.Name}: {issue.Title}", issue.Summary, vm.Model.Id);
+                break;
+            }
+            if (!await RequestRetryAsync(issue)) break;
+        }
+
+        // Даже прерванный sync мог записать файлы и создать конфликты.
+        if (vm != Selected || vm.Model.P4Client != workspace || IsBusy) return;
+        await RunBusyAsync("Refreshing workspace…", false, async _ =>
+        {
+            await CheckAsync(vm);
+            if (vm != Selected || vm.Model.P4Client != workspace) return;
+            if (await RefreshPendingAsync() && HasUnresolved)
+                AppendOutput($"{UnresolvedText}: press Resolve… to choose what to keep.");
+            await UpdateBuildStateAsync(force: true);
+            if (vm == Selected && NeedsBuild) AppendOutput($"C++ code changed: {BuildState.Summary}. Press Build Project so Unreal runs the new code.");
+        }, openLog: false);
     }
 
     /// <summary>
     /// p4 не перезаписал файлы, доступные на запись без checkout (обычно Unreal сохранил их через «Make Writable»).
     /// Спрашиваем: взять версию с сервера (локальные копии сначала уходят в резервную папку) или оставить свои.
     /// </summary>
-    private async Task ResolveWritableFilesAsync(ProfileViewModel vm, IReadOnlyList<string> files, long? changeId)
+    private async Task<bool> ResolveWritableFilesAsync(ProfileViewModel vm, IReadOnlyList<string> files, long? changeId)
     {
         var root = vm.Model.WorkspaceRoot;
         var list = string.Join(Environment.NewLine, files.Take(8).Select(f => "  " + ProfilePaths.ToRelative(root, f)));
         var more = files.Count > 8 ? $"{Environment.NewLine}  …and {files.Count - 8} more" : "";
         var choice = _dialogs.Choose(
             files.Count == 1 ? "1 file wasn't updated" : $"{files.Count} files weren't updated",
-            "Perforce didn't overwrite these files: they are writable on your disk but not checked out " +
-            "(usually Unreal saved them with \"Make Writable\"). Everything else was synced." +
+            "Perforce kept these local files because they may have changes outside a checkout. Close editors before replacing files." +
             $"{Environment.NewLine}{Environment.NewLine}{list}{more}{Environment.NewLine}{Environment.NewLine}" +
-            "Get Server Version: replace them with the depot version. Your copies are backed up first." +
+            "Get Server Version: back up your copies, then replace them. Files missing from the target revision will be removed locally." +
             $"{Environment.NewLine}Keep Mine: leave them as they are (they stay out of date; check them out if you meant to change them).",
-            "Get Server Version", "Keep Mine");
-        if (choice != 0)
+            "Keep Mine", "Get Server Version", "Cancel");
+        if (choice != 1)
         {
             AppendOutput($"Kept {files.Count} local writable file(s); they are not updated.");
-            return;
+            return false;
         }
 
         await RunBusyAsync("Replacing writable files…", cancellable: false, async ct =>
         {
-            var backup = BackupFiles(vm, files);
+            var backup = await Task.Run(() => BackupFiles(vm, files), ct);
             AppendOutput($"Local copies backed up to {backup}");
-            await _vcs.ForceSyncFilesAsync(vm.Model, files, changeId, new Progress<string>(AppendOutput), ct);
+            await _vcs.ForceSyncFilesAsync(vm.Model, files, changeId, new Progress<string>(AppendOutput), backup, ct);
             AppendOutput($"{files.Count} file(s) replaced with the depot version.");
         });
+        return true;
     }
 
     /// <summary>Копии файлов в %LocalAppData%\PerforceLauncher\Backups\Проект\время\относительный_путь (вне воркспейса, чтобы не попасть в reconcile).</summary>
     private static string BackupFiles(ProfileViewModel vm, IReadOnlyList<string> files)
     {
-        return LocalBackup.Save(vm.Name, vm.Model.WorkspaceRoot, files);
+        return LocalBackup.Save(vm.Name, vm.Model.WorkspaceRoot, files, requireAll: true);
     }
 
     private async Task SyncToChangeAsync(HistoryEntry? entry)
@@ -594,37 +781,22 @@ public sealed partial class MainViewModel : ObservableObject
             $"\"{entry.FirstLine}\" by {entry.User}{Environment.NewLine}{Environment.NewLine}" +
             "Files will match the depot as of this changelist. Newer changes leave your workspace until you press Get Latest. " +
             "Files you have opened are not touched.");
-        if (!ok) return;
-        if (EditorRunning() && !_dialogs.Confirm("Unreal Editor is running and may lock files. Continue?")) return;
-
-        IReadOnlyList<string> writable = Array.Empty<string>();
-        await RunBusyAsync($"Syncing to CL {entry.Id}…", cancellable: true, async ct =>
-        {
-            Output = "";
-            AppendOutput($"> p4 sync @{entry.Id} ({vm.Subtitle})");
-            var result = await _vcs.SyncToChangeAsync(vm.Model, entry.Id, new Progress<string>(line =>
-            {
-                AppendOutput(line);
-                if (CodeFileRx.IsMatch(line)) _codeSyncedAt[vm.Model.Id] = DateTime.Now;
-            }), ct);
-            writable = result.WritableNotUpdated;
-            AppendOutput($"Workspace is now at CL {entry.Id}" + (writable.Count > 0 ? $", except {writable.Count} writable file(s)." : "."));
-        });
-        if (writable.Count > 0) await ResolveWritableFilesAsync(vm, writable, entry.Id);
-        _watcher.ResetNotified(vm.Model.Id);
-        await CheckAsync(vm);
-        await UpdateBuildStateAsync(force: true);
+        if (ok) await SyncAsync(vm, changeId: entry.Id);
     }
 
+    private ICommand WorkspaceCommand(string text, Func<object?, Task> execute, Func<object?, bool>? can = null) =>
+        new AsyncRelayCommand(p => RunBusyAsync(text, false, _ => execute(p), openLog: false),
+            p => !IsBusy && Selected != null && (can?.Invoke(p) ?? true));
+
     /// <summary>Единая обёртка для долгих операций: индикатор, журнал, отмена (убивает процесс p4).</summary>
-    private async Task RunBusyAsync(string text, bool cancellable, Func<CancellationToken, Task> body)
+    private async Task RunBusyAsync(string text, bool cancellable, Func<CancellationToken, Task> body, bool openLog = true)
     {
         if (IsBusy) throw new InvalidOperationException($"Please wait: {BusyText.TrimEnd('…')} is still running.");
         _opCts = cancellable ? new CancellationTokenSource() : null;
         BusyText = text;
         CanCancel = cancellable;
         IsBusy = true;
-        IsLogOpen = true;
+        if (openLog) IsLogOpen = true;
         try { await body(_opCts?.Token ?? CancellationToken.None); }
         catch (OperationCanceledException) { AppendOutput("Cancelled."); }
         finally
@@ -651,7 +823,7 @@ public sealed partial class MainViewModel : ObservableObject
             var id = vm.Model.Id;
             if (UnresolvedCount > 0)
                 candidates.Add(($"resolve:{id}:{UnresolvedCount}",
-                    $"{UnresolvedText}: you and a teammate both changed {(UnresolvedCount == 1 ? "it" : "them")}. Submit is blocked until you resolve.",
+                    $"{UnresolvedText}. Resolve conflicts before submitting the affected changelist.",
                     "Resolve…", () => ResolveCommand.Execute(null)));
             if (_buildState.NeedsBuild)
                 candidates.Add(($"build:{id}:{_buildState.Summary}",
@@ -672,6 +844,7 @@ public sealed partial class MainViewModel : ObservableObject
         HintActionText = pick.ActionText ?? "";
         HintText = pick.Text ?? "";
         OnPropertyChanged(nameof(HintIsBuild));
+        OnPropertyChanged(nameof(HintIsResolve));
     }
 
     private void RunHintAction()
@@ -722,10 +895,11 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Окно стало активным (пользователь мог собрать проект в IDE) — обновить подсказку.</summary>
     public void OnWindowActivated()
     {
+        if (IsBusy) return;
         RefreshPendingIfStale();
         _ = LoadActivityAsync(force: false);
         if (_checkoutTabActive) EnsureCheckoutsFresh();
-        if (!IsBusy) _ = UpdateBuildStateAsync();
+        _ = UpdateBuildStateAsync();
     }
 
     /// <summary>Инкрементальная сборка editor-цели через Build.bat движка. true — собрано.</summary>
@@ -782,7 +956,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (found.Any(i => i.Severity == BuildSeverity.Error))
                 _dialogs.ShowDialog(new BuildIssuesViewModel($"{name}: build failed", found, profile, _dialogs, CopyToClipboard));
             else
-                _dialogs.Error($"{name}: build failed.\n\nThe compiler output is in Activity (errors are near the end).");
+                _dialogs.Error($"{name}: build failed.\n\nThe compiler output is in the operation log (errors are near the end).");
         }
         return ok;
     }
@@ -790,8 +964,10 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Перед запуском редактора: код новее сборки — предложить собрать. false — запуск отменён.</summary>
     private async Task<bool> OfferBuildBeforeLaunchAsync(ProjectProfile profile)
     {
-        if (IsBusy || EditorRunning()) return true;   // уже что-то идёт / редактор открыт: не мешаем
+        if (IsBusy) return false;
+        if (EditorRunning()) return true;
         var state = await CheckBuildStateAsync(profile);
+        if (IsBusy || Find(profile) == null) return false;
         if (Selected?.Model.Id == profile.Id) { BuildState = state; UpdateHint(); }
         if (!state.NeedsBuild) return true;
 
@@ -821,6 +997,11 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Запуск редактора проекта из меню трея.</summary>
     public Task LaunchEditorAsync(Guid profileId)
     {
+        if (IsBusy)
+        {
+            _notifier.Notify("Launch postponed", $"Wait for the current operation to finish and try again. {BusyText}", profileId);
+            return Task.CompletedTask;
+        }
         var vm = Profiles.FirstOrDefault(p => p.Model.Id == profileId);
         var editor = vm == null ? null : _actions.GetActions(vm.Model).FirstOrDefault(a => a.Id == "editor");
         if (vm == null || editor == null) return Task.CompletedTask;
@@ -832,20 +1013,16 @@ public sealed partial class MainViewModel : ObservableObject
     {
         var vm = Selected!;
         var ws = await _dialogs.PickWorkspaceAsync(vm.Model);
-        if (ws == null || ws.Name == vm.Model.P4Client) return;
+        if (ws == null || ws.Name == vm.Model.P4Client || vm != Selected) return;
 
         if (Process.GetProcessesByName("UnrealEditor").Length > 0 &&
             !_dialogs.Confirm("Unreal Editor is running. Switch workspace anyway?")) return;
 
-        vm.Model.P4Client = ws.Name;
-        vm.Model.WorkspaceRoot = ws.Root;
-        if (_settings.ApplyP4SetOnSwitch) await _vcs.SetActiveWorkspaceAsync(vm.Model, ws.Name);
-
-        _store.Save(_settings);
-        _watcher.ResetNotified(vm.Model.Id);
-        vm.ResetStatus();
-        RebuildActions();
-        await CheckAsync(vm);
+        var next = vm.Model.Clone();
+        next.P4Client = ws.Name;
+        next.WorkspaceRoot = ws.Root;
+        if (_settings.ApplyP4SetOnSwitch) await _vcs.SetActiveWorkspaceAsync(next, ws.Name);
+        if (vm == Selected) await CheckAsync(ReplaceProfile(vm, next));
     }
 
     private async Task LoginAsync()
@@ -877,33 +1054,34 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void ClearPending()
     {
+        ++_pendingVersion;
         _changelists = Array.Empty<PendingChangelist>();
+        _selectedPending = Array.Empty<PendingFileViewModel>();
         PendingFiles.Clear();
         _headers.Clear();
         _selectedChangelistId = null;   // другой профиль — свои changelist'ы
         PendingError = "";
         _pendingLoadedAt = DateTime.MinValue;
-        OnPropertyChanged(nameof(SubmitButtonText));
-        OnPropertyChanged(nameof(PendingHeader));
-        OnPropertyChanged(nameof(PendingCount));
-        OnPropertyChanged(nameof(PendingCountText));
+        UpdateChangelistSelection();
+        NotifyPendingChanged();
     }
 
     /// <summary>Вызывается при активации окна: обновляет pending не чаще раза в 10 секунд.</summary>
     public void RefreshPendingIfStale()
     {
-        if (Selected != null && DateTime.UtcNow - _pendingLoadedAt > TimeSpan.FromSeconds(10))
+        if (!IsBusy && Selected != null && DateTime.UtcNow - _pendingLoadedAt > TimeSpan.FromSeconds(10))
             _ = RefreshPendingAsync();
     }
 
-    public async Task RefreshPendingAsync()
+    public async Task<bool> RefreshPendingAsync(bool strict = false)
     {
         var vm = Selected;
-        if (vm == null) return;
+        if (vm == null) return false;
+        int version = ++_pendingVersion;
         try
         {
-            var list = await _vcs.GetPendingAsync(vm.Model);
-            if (vm != Selected) return;   // за время запроса сменили профиль
+            var list = await _vcs.GetPendingAsync(vm.Model, strict: strict);
+            if (vm != Selected || version != _pendingVersion) return false;
             _changelists = list;
             // Список обновляется и сам (например, при возврате в окно), поэтому выделенные файлы должны это пережить.
             var keep = _selectedPending.Where(f => f.File != null).Select(f => f.File!.DepotPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -934,9 +1112,18 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            if (vm != Selected) return;
+            if (vm != Selected || version != _pendingVersion) return false;
             PendingError = ex.Message;
+            return false;
         }
+        NotifyPendingChanged();
+        UpdateHint();
+        SharedAfterPendingRefresh();
+        return true;
+    }
+
+    private void NotifyPendingChanged()
+    {
         OnPropertyChanged(nameof(PendingHeader));
         OnPropertyChanged(nameof(PendingCount));
         OnPropertyChanged(nameof(PendingCountText));
@@ -944,8 +1131,6 @@ public sealed partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(UnresolvedCount));
         OnPropertyChanged(nameof(HasUnresolved));
         OnPropertyChanged(nameof(UnresolvedText));
-        UpdateHint();
-        SharedAfterPendingRefresh();
     }
 
     /// <summary>Окно Resolve для выбранного проекта; после закрытия список Pending и подсказки обновляются.</summary>
@@ -1045,8 +1230,20 @@ public sealed partial class MainViewModel : ObservableObject
         var more = files.Count > 8 ? $"{Environment.NewLine}  ...and {files.Count - 8} more" : "";
         if (!_dialogs.Confirm($"Revert {files.Count} file(s){where}? Local modifications will be LOST.{Environment.NewLine}{Environment.NewLine}{sample}{more}")) return;
 
-        await _vcs.RevertAsync(Selected!.Model, files.Select(f => f.DepotPath).ToList(), new Progress<string>(AppendOutput));
-        await RefreshPendingAsync();
+        var profile = Selected!.Model;
+        if (!await RefreshPendingAsync(strict: true) || Selected?.Model != profile ||
+            !_changelists.SelectMany(c => c.Files).ToHashSet().IsSupersetOf(files))
+        {
+            _dialogs.Error("Could not verify the selected files in their original changelists. Nothing was reverted. Refresh Pending and review your changes.");
+            return;
+        }
+        try
+        {
+            foreach (var group in files.GroupBy(f => f.Change))
+                await _vcs.RevertAsync(profile, group.Select(f => f.DepotPath).ToList(), new Progress<string>(AppendOutput),
+                    changeId: group.Key);
+        }
+        finally { await RefreshPendingAsync(); }
     }
 
     private async Task EditDescriptionAsync(long? id = null)
@@ -1071,13 +1268,22 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task SubmitAsync(long? changelistId = null)
     {
         var vm = Selected!;
-        if (IsBusy) throw new InvalidOperationException($"Please wait: {BusyText.TrimEnd('…')} is still running.");
+        var profile = vm.Model;
+        var workspace = profile.P4Client;
         var targetId = changelistId ?? ResolveTargetChangelist()?.Id;
         if (targetId != null) SelectChangelist(targetId.Value);   // видно, какой changelist отправляется
         if (targetId == null) return;
 
         // Состав changelist'а и пометки P4IGNORE берём свежими: список мог устареть с прошлого обновления.
-        await RefreshPendingAsync();
+        async Task<bool> ReloadAsync()
+        {
+            if (Selected == vm && workspace == profile.P4Client && await RefreshPendingAsync(strict: true)
+                && Selected == vm && profile.P4Client == workspace) return true;
+            _dialogs.Error("Could not verify the changelist. Nothing was submitted. Refresh Pending and try again.\n\n" + PendingError);
+            return false;
+        }
+
+        if (!await ReloadAsync()) return;
         var cl = _changelists.FirstOrDefault(c => c.Id == targetId);
         if (cl == null) { _dialogs.Error("The changelist no longer exists."); return; }
         if (cl.Files.Count == 0) { _dialogs.Error($"{cl.Title} has no files to submit."); return; }
@@ -1092,31 +1298,9 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        // Файлы под P4IGNORE, но уже в депо: коммит изменит их для всей команды. Спрашиваем явно (по умолчанию «No»).
-        var ignored = cl.Files.Where(f => f.IsIgnored).ToList();
-        if (ignored.Count > 0)
-        {
-            var list = string.Join(Environment.NewLine, ignored.Take(8).Select(f =>
-                $"  {ProfilePaths.ToRelative(vm.Model.WorkspaceRoot, f.LocalPath)}   [{f.Action}, rule {f.IgnoredBy}]"));
-            var more = ignored.Count > 8 ? $"{Environment.NewLine}  ...and {ignored.Count - 8} more" : "";
-            var proceed = _dialogs.Confirm(
-                $"{ignored.Count} of {cl.Files.Count} file(s) match .p4ignore but are already tracked in the depot:{Environment.NewLine}{Environment.NewLine}" +
-                $"{list}{more}{Environment.NewLine}{Environment.NewLine}" +
-                "These are usually generated or local files (e.g. .sln). Submitting changes them for the whole team." +
-                $"{Environment.NewLine}Tip: cancel, then revert them or move them to another changelist ('Move to').{Environment.NewLine}{Environment.NewLine}" +
-                "Submit anyway?");
-            if (!proceed) return;
-        }
-
-        // Частые ошибки: сгенерированные и огромные файлы. Решает пользователь (по умолчанию «No»).
+        // Единый список предупреждений по свежему составу changelist.
         var warnings = SubmitChecks.Evaluate(vm.Model.WorkspaceRoot, cl.Files);
-        if (warnings.Count > 0)
-        {
-            var shown = string.Join(Environment.NewLine, warnings.Take(8).Select(w => "  " + w));
-            var rest = warnings.Count > 8 ? $"{Environment.NewLine}  ...and {warnings.Count - 8} more" : "";
-            if (!_dialogs.Confirm($"Check these files before submitting:{Environment.NewLine}{Environment.NewLine}{shown}{rest}{Environment.NewLine}{Environment.NewLine}" +
-                                  $"They are usually local or generated and should not go to the depot.{Environment.NewLine}Submit anyway?")) return;
-        }
+        if (warnings.Count > 0 && !ReviewPrompt.Submit($"{vm.Name} / {cl.Title}", warnings).Ask(_dialogs)) return;
 
         var caption = $"Submit {cl.Files.Count} file(s) from {cl.Title} to {vm.Subtitle}. Description:";
         var desc = _dialogs.PromptText("Submit", caption, cl.Description, "Submit", requireEnglish: true);
@@ -1138,28 +1322,39 @@ public sealed partial class MainViewModel : ObservableObject
             }
         }
 
-        Output = "";
-        AppendOutput("Description: " + desc.Replace(Environment.NewLine, " / "));
-        var profile = vm.Model;
-        var id = cl.Id;
-        if (cl.IsDefault)
+        async Task<bool> VerifyAsync(long number, string expectedDescription)
         {
-            // p4 submit работает только с нумерованным changelist'ом: создаём его и переносим файлы из default.
-            id = await _vcs.CreateChangelistAsync(profile, desc);
-            await _vcs.MoveFilesAsync(profile, id, cl.Files.Select(f => f.DepotPath).ToList());
-            AppendOutput($"Created CL {id} from default changelist.");
-        }
-        else if (desc != cl.Description)
-        {
-            await _vcs.UpdateChangelistDescriptionAsync(profile, id, desc);
+            if (!await ReloadAsync()) return false;
+            var current = _changelists.FirstOrDefault(c => c.Id == number);
+            if (current != null && current.Description.Trim().ReplaceLineEndings() == expectedDescription.Trim().ReplaceLineEndings()
+                && current.Files.OrderBy(f => f.DepotPath, StringComparer.Ordinal)
+                    .SequenceEqual(cl.Files.Select(f => f with { Change = number }).OrderBy(f => f.DepotPath, StringComparer.Ordinal)))
+                return true;
+            _dialogs.Error("The changelist changed during review. Nothing was submitted. Check the refreshed files and description, then try again.");
+            return false;
         }
 
-        AppendOutput($"> p4 submit -c {id}");
+        // За время ввода описания другой клиент мог изменить файлы, конфликты или сам changelist.
+        var id = cl.Id;
+        if (!await VerifyAsync(id, cl.Description)) return;
+        IsLogOpen = true;
+        Output = "";
+        AppendOutput("Description: " + desc.Replace(Environment.NewLine, " / "));
         try
         {
-            // Submit не отменяем: обрыв посреди отправки оставил бы changelist в неясном состоянии.
-            await RunBusyAsync($"Submitting CL {id}…", cancellable: false,
-                _ => _vcs.SubmitAsync(profile, id, new Progress<string>(AppendOutput)));
+            if (cl.IsDefault)
+            {
+                id = await _vcs.CreateChangelistAsync(profile, desc);
+                await _vcs.MoveFilesAsync(profile, id, cl.Files.Select(f => f.DepotPath).ToList());
+                AppendOutput($"Created CL {id} from default changelist.");
+            }
+            else if (desc != cl.Description)
+                await _vcs.UpdateChangelistDescriptionAsync(profile, id, desc);
+
+            if ((cl.IsDefault || desc != cl.Description) && !await VerifyAsync(id, desc)) return;
+            BusyText = $"Submitting CL {id}…";
+            AppendOutput($"> p4 submit -c {id}");
+            await _vcs.SubmitAsync(profile, id, new Progress<string>(AppendOutput));
             AppendOutput("Submit finished.");
             Book.Remember(desc);
             _notifier.Notify("Submitted", $"{cl.Files.Count} file(s) submitted in CL {id}.", profile.Id);
@@ -1196,6 +1391,7 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task LoadActivityAsync(bool force)
     {
         var vm = Selected;
+        int version = _selectionVersion;
         if (vm == null || !ShowActivity || Activity.IsBusy) return;
         if (!force && Activity.IsLoaded && DateTime.UtcNow - Activity.LoadedAt < TimeSpan.FromMinutes(10)) return;
         Activity.IsBusy = true;
@@ -1203,14 +1399,14 @@ public sealed partial class MainViewModel : ObservableObject
         {
             var me = !string.IsNullOrWhiteSpace(vm.Model.P4User) ? vm.Model.P4User : (await _vcs.GetConnectionInfoAsync(vm.Model)).User;
             var commits = await _vcs.GetActivityAsync(vm.Model, ActivityViewModel.RangeStart(DateTime.Today));
-            if (vm != Selected) return;   // за время запроса сменили проект
+            if (version != _selectionVersion) return;   // за время запроса сменили проект
             Activity.SetData(commits, me);
         }
         catch (Exception ex)
         {
-            if (vm == Selected) Activity.Error = ex.Message;   // карта вторична: ошибка не должна мешать работе
+            if (version == _selectionVersion) Activity.Error = ex.Message;   // карта вторична: ошибка не должна мешать работе
         }
-        finally { Activity.IsBusy = false; }
+        finally { if (version == _selectionVersion) Activity.IsBusy = false; }
     }
 
     // ---------- checked out: кто что держит (p4 opened -a) ----------
@@ -1278,13 +1474,14 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task LoadCheckoutsAsync()
     {
         var vm = Selected;
+        int version = _selectionVersion;
         if (vm == null || _checkoutBusy) return;
         CheckoutBusy = true;
         try
         {
             var me = !string.IsNullOrWhiteSpace(vm.Model.P4User) ? vm.Model.P4User : (await _vcs.GetConnectionInfoAsync(vm.Model)).User;
             var files = await _vcs.GetCheckedOutAsync(vm.Model);
-            if (vm != Selected) return;   // за время запроса сменили профиль
+            if (version != _selectionVersion) return;   // за время запроса сменили профиль
             _checkoutMe = me;
             _checkoutAll = files;
             _checkoutLoaded = true;
@@ -1301,11 +1498,11 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            if (vm != Selected) return;
+            if (version != _selectionVersion) return;
             _checkoutLoaded = true;
             CheckoutError = ex.Message;
         }
-        finally { CheckoutBusy = false; }
+        finally { if (version == _selectionVersion) CheckoutBusy = false; }
     }
 
     private bool IsMe(string user) => string.Equals(user, _checkoutMe, StringComparison.OrdinalIgnoreCase);
@@ -1430,13 +1627,14 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task LoadHistoryAsync(bool reset)
     {
         var vm = Selected;
+        int version = _selectionVersion;
         if (vm == null || _historyBusy) return;
         _historyBusy = true;
         try
         {
             long? before = reset || _history.Count == 0 ? null : _history[^1].Id;   // список идёт от новых к старым
             var page = await _vcs.GetHistoryAsync(vm.Model, HistoryPageSize, before);
-            if (vm != Selected) return;   // за время запроса сменили профиль
+            if (version != _selectionVersion) return;   // за время запроса сменили профиль
             if (reset) ClearHistory();
             foreach (var c in page) _history.Add(new HistoryEntry(c, vm.HaveChange));
             HistoryHasMore = page.Count >= HistoryPageSize;
@@ -1445,9 +1643,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            if (vm == Selected) HistoryError = ex.Message;
+            if (version == _selectionVersion) HistoryError = ex.Message;
         }
-        finally { _historyBusy = false; }
+        finally { if (version == _selectionVersion) _historyBusy = false; }
     }
 
     private async Task LoadHistoryDetailsAsync(HistoryEntry? entry)
@@ -1483,6 +1681,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// запуском за сессию показываем, что именно будет выполнено (защита от подменённого settings.json).</summary>
     private async Task RunActionAsync(ILaunchAction action, ProjectProfile profile)
     {
+        if (IsBusy || Find(profile) == null) return;
         if (action is CustomCommandAction custom && !_approvedCustom.Contains(custom.CommandLine))
         {
             var ok = _dialogs.Confirm(
@@ -1494,12 +1693,12 @@ public sealed partial class MainViewModel : ObservableObject
         }
         // Движок сам не предлагает пересобрать, если код новее DLL, — и запускается со старым кодом.
         if (action.Id == "editor" && !await OfferBuildBeforeLaunchAsync(profile)) return;
-        await action.ExecuteAsync(profile);
+        if (!IsBusy && Find(profile) != null) await action.ExecuteAsync(profile);
     }
 
     // ---------- events ----------
 
-    private ProfileViewModel? Find(ProjectProfile p) => Profiles.FirstOrDefault(x => x.Model.Id == p.Id);
+    private ProfileViewModel? Find(ProjectProfile p) => Profiles.FirstOrDefault(x => x.Model == p);
 
     // ---------- reminders: startup / wake from sleep ----------
 
@@ -1549,7 +1748,7 @@ public sealed partial class MainViewModel : ObservableObject
         catch (Exception) { /* напоминание вторично: ошибки проверки уже видны в статусе профилей */ }
         finally { _batchNotify = false; _reminding = false; }
 
-        var behind = Profiles.Where(p => p.IsBehind && p.Model.NotificationsEnabled).ToList();
+        var behind = Profiles.Where(p => p.IsBehind && p.Behind > 0 && p.Model.NotificationsEnabled).ToList();
         if (behind.Count > 0)
         {
             string Line(ProfileViewModel p)
@@ -1573,7 +1772,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void OnNewChanges(object? sender, NewChangesEventArgs e)
     {
-        if (_batchNotify) return;   // покроет общее уведомление после проверки
+        if (_batchNotify || Find(e.Profile) == null) return;   // покроет общее уведомление после проверки
         var top = e.Status.NewChanges.FirstOrDefault();
         var msg = $"{e.Status.NewChanges.Count}{(e.Status.HasMoreChanges ? "+" : "")} new commit(s)" +
                   (top != null ? $"\nLatest: CL {top.Id} by {top.User}: {top.FirstLine}" : "");

@@ -13,7 +13,12 @@ public partial class FileHistoryWindow : Window
 
 public partial class ShelvesWindow : Window
 {
-    public ShelvesWindow(ShelvesViewModel vm) { InitializeComponent(); DataContext = vm; }
+    public ShelvesWindow(ShelvesViewModel vm)
+    {
+        InitializeComponent();
+        DataContext = vm;
+        Closing += (_, e) => e.Cancel = vm.IsBusy;
+    }
 }
 
 public partial class LabelsWindow : Window
@@ -28,7 +33,39 @@ public partial class LabelsWindow : Window
 
 public partial class CleanupWindow : Window
 {
-    public CleanupWindow(CleanupViewModel vm) { InitializeComponent(); DataContext = vm; }
+    public CleanupWindow(CleanupViewModel vm)
+    {
+        InitializeComponent();
+        DataContext = vm;
+        Closing += (_, e) => e.Cancel = vm.IsDeleting;
+    }
+}
+
+public partial class ReviewWindow : Window
+{
+    public ReviewWindow(ReviewPrompt vm)
+    {
+        InitializeComponent();
+        DataContext = vm;
+        MaxHeight = System.Math.Min(MaxHeight, SystemParameters.WorkArea.Height);
+    }
+
+    private void Continue_Click(object sender, RoutedEventArgs e)
+    {
+        ((ReviewPrompt)DataContext).Accepted = true;
+        Close();
+    }
+}
+
+public partial class WorkspaceCheckWindow : Window
+{
+    public WorkspaceCheckWindow(WorkspaceCheckViewModel vm)
+    {
+        InitializeComponent();
+        DataContext = vm;
+        Loaded += async (_, _) => await vm.ScanAsync();
+        Closing += (_, e) => e.Cancel = !vm.CanClose();
+    }
 }
 
 public partial class BuildIssuesWindow : Window

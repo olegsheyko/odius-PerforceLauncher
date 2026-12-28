@@ -1,12 +1,12 @@
-using System.Text.RegularExpressions;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using PerforceLauncher.Core.Models;
 
 namespace PerforceLauncher.Core.VersionControl;
 
-/// <summary>Реализация поверх p4 CLI (-ztag -Mj). Каждый вызов явно получает -p/-u/-c из профиля,
+/// <summary>Реализация поверх p4 CLI (-G). Каждый вызов явно получает -p/-u/-c из профиля,
 /// поэтому профили не влияют друг на друга и не трогают глобальные настройки.</summary>
-public sealed class P4VersionControl : IVersionControl
+public sealed partial class P4VersionControl : IVersionControl
 {
     private const int MaxNewChanges = 100;
     private readonly Func<string> _p4Path;
@@ -40,7 +40,9 @@ public sealed class P4VersionControl : IVersionControl
 
         IReadOnlyList<ChangeInfo> news = Array.Empty<ChangeInfo>();
         bool more = false;
-        if (latestCl > haveCl)
+        // #have может достичь последнего CL уже после загрузки первого файла этого CL.
+        var partial = false;
+        if (latestCl > 0 && latestCl >= haveCl)
         {
             // «#have» врёт для changelist'ов, состоящих только из удалений: удалённого файла нет в have-списке,
             // поэтому после sync «have» навсегда застревает на предыдущем CL (а свои коммиты выглядят «новыми»).
@@ -48,32 +50,47 @@ public sealed class P4VersionControl : IVersionControl
             HashSet<long>? needed = null;
             try
             {
-                var rows = await RunTaggedAsync(profile, ct, "cstat", $"{scope}@>{haveCl}");
+                var rows = await RunTaggedAsync(profile, ct, "cstat", $"{scope}@>{Math.Max(0, haveCl - 1)}");
                 var statuses = rows
                     .Select(r => (Ok: long.TryParse(Str(r, "change"), out var id), Id: id, Status: Str(r, "status")))
                     .Where(x => x.Ok).ToList();
-                needed = statuses.Where(x => x.Status != "have").Select(x => x.Id).ToHashSet();
-                if (needed.Count == 0)
+                partial = statuses.Any(x => x.Id == haveCl && x.Status == "partial");
+                needed = statuses.Where(x => x.Status != "have" && (x.Id > haveCl || (partial && x.Id == haveCl)))
+                    .Select(x => x.Id).ToHashSet();
+                if (needed.Count == 0 && statuses.Any(x => x.Id == latestCl && x.Status == "have"))
                     haveCl = latestCl;   // всё синхронизировано
-                else
+                else if (needed.Count > 0)
                 {
                     var firstNeeded = needed.Min();
                     haveCl = Math.Max(haveCl, statuses.Where(x => x.Status == "have" && x.Id < firstNeeded)
                         .Select(x => x.Id).DefaultIfEmpty(haveCl).Max());
                 }
+                else needed = null;
             }
-            catch (P4Exception) { /* старый сервер без cstat: остаёмся на «#have» */ }
+            catch (P4Exception ex) when (!ex.IsAuthError && ex.Message.Contains("Unknown command", StringComparison.OrdinalIgnoreCase))
+            { /* Старый сервер без cstat. Оставшиеся файлы проверим через preview. */ }
 
-            if (haveCl < latestCl)
+            // Например, когда P4V скачал один новый CL поверх неполного старого.
+            // Не запрашиваем всю историю cstat, для обнаружения пропуска достаточно одного файла.
+            if (!partial && (haveCl == latestCl || needed == null) && !profile.UnfinishedSyncs.Any(x => x.Matches(profile)))
+            {
+                var remaining = await PreviewTargetAsync(profile, scope, ct, limit: 1);
+                if (remaining is { Count: 0 }) haveCl = latestCl;
+                partial = haveCl == latestCl && remaining?.Any(line => System.Text.RegularExpressions.Regex.IsMatch(line,
+                    @"#\d+ - (?:added|updating|deleted|replacing|refreshing)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) == true;
+                if (remaining == null && needed == null && haveCl == latestCl)
+                    throw new P4Exception("Could not verify the workspace status. Refresh to try again.");
+            }
+            if (haveCl < latestCl || (partial && needed?.Contains(haveCl) == true))
             {
                 var candidates = await QueryChangesAsync(profile, ct, "-l", "-m", MaxNewChanges.ToString(),
-                    "-s", "submitted", $"{scope}@>{haveCl}");
+                    "-s", "submitted", $"{scope}@>{(partial ? haveCl - 1 : haveCl)}");
                 news = needed == null ? candidates : candidates.Where(c => needed.Contains(c.Id)).ToList();
                 more = candidates.Count >= MaxNewChanges;
             }
         }
 
-        return new VcsStatus(haveCl, latestCl, news, more, ws, DateTime.Now);
+        return new VcsStatus(haveCl, latestCl, news, more, ws, DateTime.Now) { HasPartialChange = partial };
     }
 
     public async Task<(string User, string Server)> GetConnectionInfoAsync(ProjectProfile profile, CancellationToken ct = default)
@@ -112,43 +129,138 @@ public sealed class P4VersionControl : IVersionControl
     }
 
     public Task<SyncResult> SyncAsync(ProjectProfile profile, IProgress<string>? progress, CancellationToken ct = default) =>
-        SyncTargetAsync(profile, new[] { Scope(profile) }, progress, ct);
+        SyncTargetAsync(profile, Scope(profile), progress, ct);
 
     public Task<SyncResult> SyncToChangeAsync(ProjectProfile profile, long changeId, IProgress<string>? progress, CancellationToken ct = default) =>
-        SyncTargetAsync(profile, new[] { $"{Scope(profile)}@{changeId}" }, progress, ct);
+        SyncTargetAsync(profile, $"{Scope(profile)}@{changeId}", progress, ct);
 
-    public async Task ForceSyncFilesAsync(ProjectProfile profile, IReadOnlyList<string> localPaths, long? changeId, IProgress<string>? progress, CancellationToken ct = default)
+    public async Task ForceSyncFilesAsync(ProjectProfile profile, IReadOnlyList<string> localPaths, long? changeId, IProgress<string>? progress,
+        string backupRoot, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+        if (localPaths.Count == 0) return;
+        var root = profile.WorkspaceRoot;
+        if (string.IsNullOrEmpty(backupRoot) || localPaths.Any(f => !IsWorkspaceFile(root, f)))
+            throw new P4Exception("Cannot verify every file and backup in this workspace. Review the paths in P4V before replacing files.");
+
+        var args = Prefix(profile, tagged: false).Concat(new[] { "-s", "sync", "-f" });
         var rev = changeId is { } c ? $"@{c}" : "";
-        foreach (var chunk in localPaths.Chunk(50))
+        // Явная замена только одного файла за раз. Во время загрузки предыдущего могли появиться новые правки.
+        foreach (var path in localPaths)
         {
-            var r = await SyncTargetAsync(profile, chunk.Select(f => EscapePath(f) + rev).Prepend("-f").ToArray(), progress, ct);
+            ct.ThrowIfCancellationRequested();
+            var copy = Path.Combine(backupRoot, Path.GetRelativePath(root, path));
+            if (!IsWorkspaceFile(root, path) || !IsWorkspaceFile(backupRoot, copy))
+                throw new P4Exception($"Cannot verify the backup of {path}. Replacement stopped.");
+            using (var original = File.OpenRead(path))
+            using (var backup = File.OpenRead(copy))
+            {
+                if (original.Length != backup.Length ||
+                    !(await SHA256.HashDataAsync(original, ct).ConfigureAwait(false))
+                        .SequenceEqual(await SHA256.HashDataAsync(backup, ct).ConfigureAwait(false)))
+                    throw new P4Exception($"Local edits changed after backup. Review {path} and retry.");
+            }
+            ct.ThrowIfCancellationRequested();
+            var run = await ProcessRunner.RunAsync(P4Exe(), args.Append(EscapePath(path) + rev),
+                onLine: l => progress?.Report(l), ct: ct);
+            var r = SyncResult.FromOutput(run);
+            if (r.Error != null) throw Wrap(r.Error);
             if (r.WritableNotUpdated.Count > 0)   // с -f такого быть не должно, но молча не теряем
                 throw new P4Exception("Perforce still refused to overwrite: " + string.Join(", ", r.WritableNotUpdated));
+            if (run.StdOut.Any(l => System.Text.RegularExpressions.Regex.IsMatch(l, @"#[0-9]+ - is opened\b")))
+                throw new P4Exception("Perforce skipped an open file. Review Pending before retrying.");
         }
     }
 
-    private static readonly Regex ClobberRx = new(@"^Can't clobber writable file (?<path>.+?)\s*$", RegexOptions.IgnoreCase);
-
-    private async Task<SyncResult> SyncTargetAsync(ProjectProfile profile, string[] syncArgs, IProgress<string>? progress, CancellationToken ct)
+    private static bool IsWorkspaceFile(string root, string path)
     {
-        var args = Prefix(profile, tagged: false).Concat(syncArgs.Prepend("sync"));
-        var res = await ProcessRunner.RunAsync(P4Exe(), args, onLine: l => progress?.Report(l), ct: ct);
-        if (res.ExitCode == 0) return SyncResult.Clean;
+        if (!SyncResult.IsLocalFilePath(path) || string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root))
+            return false;
+        try
+        {
+            var file = Path.GetFullPath(path);
+            var prefix = Path.GetFullPath(root).TrimEnd('\\') + '\\';
+            if (!file.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
 
-        // Остальные файлы при этом синкнуты: «не стал перезаписывать» — не ошибка sync, а вопрос пользователю.
-        var errors = res.StdErr.Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
-        var writable = errors.Select(l => ClobberRx.Match(l)).Where(m => m.Success).Select(m => m.Groups["path"].Value).ToList();
-        var other = errors.Where(l => !ClobberRx.IsMatch(l)).ToList();
-        if (writable.Count > 0 && other.Count == 0) return new SyncResult(writable);
-        // В сообщение — только ошибки: весь вывод sync (сотни строк «updating …») уже есть в журнале.
-        throw Wrap(other.Count > 0 ? string.Join(Environment.NewLine, other.Take(20))
-            : string.Join(Environment.NewLine, res.StdOut.TakeLast(5)));
+            // Проверяем до резервного копирования и повторно перед -f. Junction может вести за пределы проекта.
+            var part = file[..3];
+            foreach (var name in file[3..].Split('\\'))
+            {
+                part = Path.Combine(part, name);
+                var attributes = File.GetAttributes(part);
+                if (attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                    (part == file && attributes.HasFlag(FileAttributes.Directory))) return false;
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<SyncResult> SyncTargetAsync(ProjectProfile profile, string target, IProgress<string>? progress, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        // Первый -s размечает вывод, второй защищает локальные изменения даже при clobber.
+        var args = Prefix(profile, tagged: false).Concat(new[] { "-s", "sync", "-s", target });
+        var run = await ProcessRunner.RunAsync(P4Exe(), args, onLine: l => progress?.Report(l), ct: ct);
+        var result = SyncResult.FromOutput(run);
+        if (result.WritableNotUpdated.Any(f => !IsWorkspaceFile(profile.WorkspaceRoot, f)))
+            result = new SyncResult([], "Perforce skipped local changes. Cannot verify every file in this workspace. Review the paths in P4V."
+                + Environment.NewLine + string.Join(Environment.NewLine, result.WritableNotUpdated));
+        if (result.Error == null || IsAuthError(result.Error)) return result;
+
+        // #have может уже показывать последний CL после загрузки только одного его файла.
+        progress?.Report("Checking for remaining files…");
+        try
+        {
+            return result with { Remaining = await PreviewTargetAsync(profile, target, ct) };
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return result; // Отмена проверки не должна скрыть исходную ошибку.
+        }
+    }
+
+    private static string SyncSpec(ProjectProfile profile, long? changeId, string? label) =>
+        Scope(profile) + (changeId is { } id ? $"@{id}" : label != null ? $"@{label}" : "");
+
+    public Task<IReadOnlyList<string>?> PreviewSyncAsync(ProjectProfile profile, long? changeId, string? label,
+        CancellationToken ct = default) => PreviewTargetAsync(profile, SyncSpec(profile, changeId, label), ct);
+
+    private async Task<IReadOnlyList<string>?> PreviewTargetAsync(ProjectProfile profile, string target, CancellationToken ct, int limit = 10)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        try
+        {
+            var args = Prefix(profile, tagged: false).Concat(new[] { "-s", "sync", "-n", "-m", limit.ToString(), target });
+            var preview = await ProcessRunner.RunAsync(P4Exe(), args, ct: timeout.Token).ConfigureAwait(false);
+            timeout.Token.ThrowIfCancellationRequested();
+            return SyncResult.ReadPreview(preview);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or P4Exception or IOException
+            or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            ct.ThrowIfCancellationRequested();
+            return null;
+        }
     }
 
     /// <summary>Локальный путь как аргумент p4: символы ревизий/шаблонов экранируются (%40 %23 %2A %25).</summary>
     private static string EscapePath(string path) =>
         path.Replace("%", "%25").Replace("@", "%40").Replace("#", "%23").Replace("*", "%2A");
+
+    // Ответы p4 уже содержат %40, %23, %2A, %25. Повторное экранирование меняет имя файла.
+    private static string DepotFile(string path)
+    {
+        if (!path.StartsWith("//", StringComparison.Ordinal) || path.Contains("...") ||
+            path.IndexOfAny(['*', '@', '#', '\uFFFD', '?']) >= 0 || path.Any(char.IsControl))
+            throw new P4Exception("Perforce returned an ambiguous file name. Review the paths in P4V.");
+        return path;
+    }
 
     public async Task LoginAsync(ProjectProfile profile, string password, CancellationToken ct = default)
     {
@@ -222,11 +334,10 @@ public sealed class P4VersionControl : IVersionControl
 
     // ---------- pending changes / submit ----------
 
-    private const int MaxCheckedOut = 20000;
-
     public async Task<IReadOnlyList<CheckedOutFile>> GetCheckedOutAsync(ProjectProfile profile, CancellationToken ct = default)
     {
-        var rows = await RunTaggedAsync(profile, ct, "opened", "-a", "-m", MaxCheckedOut.ToString(), Scope(profile));
+        // Неполный ответ нельзя считать доказательством, что коллега освободил файл.
+        var rows = await ReadTaggedAsync(profile, ct, ["opened", "-a", Scope(profile)], strict: true);
         return rows.Select(o =>
         {
             long.TryParse(Str(o, "change"), out var change);   // "default" -> 0
@@ -240,8 +351,9 @@ public sealed class P4VersionControl : IVersionControl
 
     public async Task<IReadOnlyList<UnresolvedFile>> GetUnresolvedAsync(ProjectProfile profile, CancellationToken ct = default)
     {
+        profile = await WithWorkspaceRootAsync(profile, ct);
         // -Ru: только файлы, которым нужен resolve; -Or: данные об интеграции (база и источник слияния).
-        var rows = await RunTaggedAsync(profile, ct, "fstat", "-Ru", "-Or", Scope(profile));
+        var rows = await ReadTaggedAsync(profile, ct, ["fstat", "-Ru", "-Or", Scope(profile)], strict: true);
         var authors = new Dictionary<long, (string User, string Desc)>();
         var result = new List<UnresolvedFile>();
         foreach (var o in rows)
@@ -307,14 +419,14 @@ public sealed class P4VersionControl : IVersionControl
     public async Task PrintRevisionAsync(ProjectProfile profile, string depotPath, int rev, string outputFile, CancellationToken ct = default)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(outputFile)!);
-        await RunUntaggedAsync(profile, null, ct, "print", "-q", "-o", outputFile, $"{EscapePath(depotPath)}#{rev}");
+        await RunUntaggedAsync(profile, null, ct, "print", "-q", "-o", outputFile, $"{DepotFile(depotPath)}#{rev}");
     }
 
     // ---------- история файла, shelve, блокировки, метки ----------
 
     public async Task<IReadOnlyList<FileRevision>> GetFileHistoryAsync(ProjectProfile profile, string depotPath, int limit, CancellationToken ct = default)
     {
-        var row = (await RunTaggedAsync(profile, ct, "filelog", "-l", "-m", Math.Clamp(limit, 1, 500).ToString(), EscapePath(depotPath))).FirstOrDefault();
+        var row = (await RunTaggedAsync(profile, ct, "filelog", "-l", "-m", Math.Clamp(limit, 1, 500).ToString(), DepotFile(depotPath))).FirstOrDefault();
         var result = new List<FileRevision>();
         if (row == null) return result;
         // filelog отдаёт одну запись с индексированными полями: rev0, change0, action0, time0, user0...
@@ -367,12 +479,12 @@ public sealed class P4VersionControl : IVersionControl
 
     public async Task LockAsync(ProjectProfile profile, IReadOnlyList<string> depotPaths, CancellationToken ct = default)
     {
-        foreach (var chunk in depotPaths.Chunk(50)) await RunUntaggedAsync(profile, null, ct, new[] { "lock" }.Concat(chunk.Select(EscapePath)).ToArray());
+        foreach (var chunk in depotPaths.Chunk(50)) await RunUntaggedAsync(profile, null, ct, new[] { "lock" }.Concat(chunk.Select(DepotFile)).ToArray());
     }
 
     public async Task UnlockAsync(ProjectProfile profile, IReadOnlyList<string> depotPaths, CancellationToken ct = default)
     {
-        foreach (var chunk in depotPaths.Chunk(50)) await RunUntaggedAsync(profile, null, ct, new[] { "unlock" }.Concat(chunk.Select(EscapePath)).ToArray());
+        foreach (var chunk in depotPaths.Chunk(50)) await RunUntaggedAsync(profile, null, ct, new[] { "unlock" }.Concat(chunk.Select(DepotFile)).ToArray());
     }
 
     public async Task<IReadOnlyList<LabelInfo>> GetLabelsAsync(ProjectProfile profile, int limit, CancellationToken ct = default)
@@ -386,7 +498,7 @@ public sealed class P4VersionControl : IVersionControl
     }
 
     public Task<SyncResult> SyncToLabelAsync(ProjectProfile profile, string label, IProgress<string>? progress, CancellationToken ct = default) =>
-        SyncTargetAsync(profile, new[] { $"{Scope(profile)}@{label}" }, progress, ct);
+        SyncTargetAsync(profile, $"{Scope(profile)}@{label}", progress, ct);
 
     // ---------- активность ----------
 
@@ -397,15 +509,26 @@ public sealed class P4VersionControl : IVersionControl
         return changes.Select(c => new CommitActivity(c.Time, c.User)).ToList();
     }
 
-    public async Task<IReadOnlyList<PendingChangelist>> GetPendingAsync(ProjectProfile profile, CancellationToken ct = default)
+    private async Task<ProjectProfile> WithWorkspaceRootAsync(ProjectProfile profile, CancellationToken ct)
     {
-        var opened = (await RunTaggedAsync(profile, ct, "opened"))
+        if (Path.IsPathFullyQualified(profile.WorkspaceRoot)) return profile;
+        var copy = profile.Clone();
+        copy.WorkspaceRoot = (await GetWorkspaceAsync(copy, copy.P4Client, ct)).Root;
+        return copy;
+    }
+
+    public async Task<IReadOnlyList<PendingChangelist>> GetPendingAsync(ProjectProfile profile, CancellationToken ct = default, bool strict = false)
+    {
+        profile = await WithWorkspaceRootAsync(profile, ct);
+        var opened = (await ReadTaggedAsync(profile, ct, ["opened"], strict))
             .Select(o =>
             {
                 var chText = Str(o, "change");
-                long.TryParse(chText, out var ch);   // "default" -> 0
+                if (!long.TryParse(chText, out var ch) && strict && chText != "default")
+                    throw new P4Exception("Cannot verify the changelist number for an open file.");
                 int.TryParse(Str(o, "rev"), out var rev);
                 var depot = Str(o, "depotFile");
+                if (strict) DepotFile(depot);
                 return new OpenedFile(depot, ToLocalPath(profile, Str(o, "clientFile"), depot),
                     Str(o, "action"), ch, Str(o, "type"), rev, null, false, o.ContainsKey("ourLock"));
             })
@@ -421,19 +544,19 @@ public sealed class P4VersionControl : IVersionControl
             if (ignored.Count > 0)
                 opened = opened.Select(f => ignored.TryGetValue(f.LocalPath, out var rule) ? f with { IgnoredBy = rule } : f).ToList();
         }
-        catch (P4Exception) { }
+        catch (P4Exception) when (!strict) { }
 
         // Файлы, которым нужен resolve (после sync): их нельзя сабмитить, пока не решены. Сбой запроса не ломает список.
         try
         {
-            var unresolved = (await RunTaggedAsync(profile, ct, "fstat", "-Ru", "-T", "depotFile", Scope(profile)))
+            var unresolved = (await ReadTaggedAsync(profile, ct, ["fstat", "-Ru", "-T", "depotFile", Scope(profile)], strict))
                 .Select(r => Str(r, "depotFile")).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (unresolved.Count > 0)
                 opened = opened.Select(f => unresolved.Contains(f.DepotPath) ? f with { NeedsResolve = true } : f).ToList();
         }
-        catch (P4Exception) { }
+        catch (P4Exception) when (!strict) { }
 
-        var pending = await QueryChangesAsync(profile, ct, "-l", "-s", "pending", "-c", profile.P4Client);
+        var pending = ParseChanges(await ReadTaggedAsync(profile, ct, ["changes", "-l", "-s", "pending", "-c", profile.P4Client], strict));
 
         var result = new List<PendingChangelist>
         {
@@ -480,11 +603,12 @@ public sealed class P4VersionControl : IVersionControl
             await RunUntaggedAsync(profile, null, ct, new[] { "reopen", "-c", target }.Concat(chunk).ToArray());
     }
 
-    public async Task RevertAsync(ProjectProfile profile, IReadOnlyList<string> depotPaths, IProgress<string>? progress, CancellationToken ct = default)
+    public async Task RevertAsync(ProjectProfile profile, IReadOnlyList<string> depotPaths, IProgress<string>? progress, CancellationToken ct = default, long? changeId = null)
     {
         foreach (var chunk in depotPaths.Chunk(50))
         {
-            var lines = await RunUntaggedAsync(profile, null, ct, new[] { "revert" }.Concat(chunk).ToArray());
+            string[] args = changeId is { } id ? ["revert", "-c", id == 0 ? "default" : id.ToString()] : ["revert"];
+            var lines = await RunUntaggedAsync(profile, null, ct, args.Concat(chunk.Select(DepotFile)).ToArray());
             foreach (var l in lines) progress?.Report(l);
         }
     }
@@ -558,9 +682,18 @@ public sealed class P4VersionControl : IVersionControl
     private static string ToLocalPath(ProjectProfile p, string clientFile, string depotFile)
     {
         static string Unescape(string s) => s.Replace("%40", "@").Replace("%23", "#").Replace("%2A", "*").Replace("%25", "%");
-        var m = System.Text.RegularExpressions.Regex.Match(clientFile, @"^//[^/]+/(.*)$");
-        if (!m.Success || string.IsNullOrWhiteSpace(p.WorkspaceRoot)) return Unescape(depotFile);
-        return Path.GetFullPath(Path.Combine(p.WorkspaceRoot, Unescape(m.Groups[1].Value)));
+        // fstat возвращает локальный путь с буквальными спецсимволами. opened даёт //client/...
+        var prefix = $"//{p.P4Client}/";
+        var mapped = clientFile.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+        if (!Path.IsPathFullyQualified(p.WorkspaceRoot) || clientFile.Contains('\uFFFD') ||
+            (!mapped && (clientFile.StartsWith("//", StringComparison.Ordinal) || !Path.IsPathFullyQualified(clientFile))))
+            throw new P4Exception($"Cannot determine the local path of {depotFile}. Refresh the workspace and check the mapping.");
+        var local = Path.GetFullPath(mapped ? Path.Combine(p.WorkspaceRoot, Unescape(clientFile[prefix.Length..])) : clientFile);
+        var relative = Path.GetRelativePath(p.WorkspaceRoot, local);
+        if (Path.IsPathRooted(relative) || relative is "." or ".." || relative.StartsWith(@"..\") ||
+            relative.IndexOfAny([':', '*', '?']) >= 0 || relative.Contains("..."))
+            throw new P4Exception($"Invalid workspace mapping for {depotFile}.");
+        return local;
     }
 
     // ---------- helpers ----------
@@ -601,7 +734,10 @@ public sealed class P4VersionControl : IVersionControl
             throw new P4Exception($"{label} contains invalid characters (leading '-' or control characters).");
     }
 
-    private async Task<List<JsonObject>> RunTaggedAsync(ProjectProfile p, CancellationToken ct, params string[] args)
+    private Task<List<JsonObject>> RunTaggedAsync(ProjectProfile p, CancellationToken ct, params string[] args) =>
+        ReadTaggedAsync(p, ct, args, strict: false);
+
+    private async Task<List<JsonObject>> ReadTaggedAsync(ProjectProfile p, CancellationToken ct, string[] args, bool strict)
     {
         // -G (marshal) вместо -Mj (JSON): JSON-режим p4 заменяет не-UTF-8 байты на «�», и кириллица
         // с не-Unicode сервера терялась ещё до приложения. Здесь байты сырые и декодируются TextDecoding.
@@ -623,15 +759,20 @@ public sealed class P4VersionControl : IVersionControl
             {
                 // severity: 1 empty, 2 info/warning (напр. "no such file(s)"), 3+ реальные ошибки
                 int.TryParse(row.GetValueOrDefault("severity"), out var sev);
-                if (sev >= 3) errors.Add(row.GetValueOrDefault("data", "").Trim());
+                var message = row.GetValueOrDefault("data", "").Trim();
+                var empty = (args[0] == "reconcile" && message.Contains("no file(s) to reconcile", StringComparison.OrdinalIgnoreCase))
+                    || (args[0] == "fstat" && args.Contains("-Ru") && message.EndsWith("no such file(s).", StringComparison.OrdinalIgnoreCase))
+                    || (args[0] == "opened" && message.Contains("not opened", StringComparison.OrdinalIgnoreCase));
+                if (sev >= 3 || (strict && !empty))
+                    errors.Add(message);
                 continue;
             }
             objects.Add(new JsonObject(row.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)JsonValue.Create(kv.Value)))));
         }
 
-        if (errors.Count > 0 && (res.ExitCode != 0 || objects.Count == 0))
+        if (errors.Count > 0 && (strict || res.ExitCode != 0 || objects.Count == 0))
             throw Wrap(string.Join(Environment.NewLine, errors));
-        if (res.ExitCode != 0 && objects.Count == 0)
+        if (res.ExitCode != 0 && (strict || objects.Count == 0))
             throw Wrap("p4 exited with code " + res.ExitCode);
         return objects;
     }
@@ -639,6 +780,11 @@ public sealed class P4VersionControl : IVersionControl
     private async Task<IReadOnlyList<ChangeInfo>> QueryChangesAsync(ProjectProfile p, CancellationToken ct, params string[] args)
     {
         var rows = await RunTaggedAsync(p, ct, new[] { "changes" }.Concat(args).ToArray());
+        return ParseChanges(rows);
+    }
+
+    private static IReadOnlyList<ChangeInfo> ParseChanges(List<JsonObject> rows)
+    {
         return rows.Select(r =>
         {
             long.TryParse(Str(r, "change"), out var id);
@@ -661,10 +807,11 @@ public sealed class P4VersionControl : IVersionControl
     private static string Str(JsonObject? o, string key) =>
         o != null && o.TryGetPropertyValue(key, out var v) && v != null ? v.ToString() : "";
 
-    private static P4Exception Wrap(string message)
+    private static bool IsAuthError(string message)
     {
         var m = message.ToLowerInvariant();
-        bool auth = m.Contains("p4passwd") || m.Contains("session has expired") || m.Contains("please login");
-        return new P4Exception(message.Trim(), auth);
+        return m.Contains("p4passwd") || m.Contains("session has expired") || m.Contains("please login");
     }
+
+    private static P4Exception Wrap(string message) => new(message.Trim(), IsAuthError(message));
 }

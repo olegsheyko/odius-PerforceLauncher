@@ -41,6 +41,7 @@
         <SolidColorBrush x:Key="AccentButtonForeground" Color="#111113"/>
         <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#111113"/>
         <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#2A2A2E"/>
+        <SolidColorBrush x:Key="AccentButtonForegroundDisabled" Color="#A1A1AA"/>
         <SolidColorBrush x:Key="AccentControlElevationBorderBrush" Color="#1A000000"/>
         <SolidColorBrush x:Key="TextOnAccentFillColorPrimaryBrush" Color="#111113"/>
         <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" Color="#F4F4F5"/>
@@ -86,6 +87,11 @@
             <Setter Property="Padding" Value="16,7"/>
             <Setter Property="MinHeight" Value="32"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Foreground" Value="{StaticResource AccentButtonForegroundDisabled}"/>
+                </Trigger>
+            </Style.Triggers>
         </Style>
         <!-- Прозрачная кнопка: подсветка только при наведении -->
         <Style x:Key="GhostButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">

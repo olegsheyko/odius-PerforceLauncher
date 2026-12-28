@@ -7,7 +7,7 @@ namespace PerforceLauncher.Core.Services;
 
 /// <summary>
 /// Перевод описаний changelist'ов на английский. Без ключей: публичный endpoint Google Translate,
-/// при его недоступности MyMemory. Текст уходит на сторонний сервис, поэтому вызывается только по кнопке.
+/// при его недоступности MyMemory. Окно предупреждает о передаче текста и при автоматическом переводе.
 /// </summary>
 public static class Translator
 {

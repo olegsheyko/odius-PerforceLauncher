@@ -9,15 +9,6 @@ public sealed class P4Exception : Exception
 }
 
 /// <summary>
-/// Итог sync. WritableNotUpdated: файлы, которые p4 не стал перезаписывать («Can't clobber writable file»):
-/// они не взяты в checkout, но доступны на запись (обычно Unreal сохранил их через «Make Writable»).
-/// </summary>
-public sealed record SyncResult(IReadOnlyList<string> WritableNotUpdated)
-{
-    public static readonly SyncResult Clean = new(Array.Empty<string>());
-}
-
-/// <summary>
 /// Абстракция над системой контроля версий. Сейчас есть одна реализация (Perforce),
 /// но UI и ChangeWatcher зависят только от этого интерфейса.
 /// </summary>
@@ -28,11 +19,17 @@ public interface IVersionControl
     /// <summary>Фактические пользователь и сервер (с учётом p4 set / P4CONFIG), для строки состояния.</summary>
     Task<(string User, string Server)> GetConnectionInfoAsync(ProjectProfile profile, CancellationToken ct = default);
     Task<WorkspaceInfo> GetWorkspaceAsync(ProjectProfile profile, string clientName, CancellationToken ct = default);
+    Task<SyncSpace?> GetSyncSpaceAsync(ProjectProfile profile, long? changeId, string? label, CancellationToken ct = default);
+    Task<IReadOnlyList<string>?> PreviewSyncAsync(ProjectProfile profile, long? changeId, string? label, CancellationToken ct = default);
+    Task<IReadOnlyList<WorkspaceDifference>> CheckWorkspaceAsync(ProjectProfile profile, CancellationToken ct = default);
+    Task RestoreWorkspaceFilesAsync(ProjectProfile profile, IReadOnlyList<WorkspaceDifference> files,
+        Action<IReadOnlyList<string>> backup, CancellationToken ct = default);
     Task<SyncResult> SyncAsync(ProjectProfile profile, IProgress<string>? progress, CancellationToken ct = default);
     /// <summary>Синхронизировать воркспейс на состояние конкретного changelist'а (откат или промежуточная версия).</summary>
     Task<SyncResult> SyncToChangeAsync(ProjectProfile profile, long changeId, IProgress<string>? progress, CancellationToken ct = default);
     /// <summary>p4 sync -f: перезаписать указанные локальные файлы версией из депо (head или @changeId).</summary>
-    Task ForceSyncFilesAsync(ProjectProfile profile, IReadOnlyList<string> localPaths, long? changeId, IProgress<string>? progress, CancellationToken ct = default);
+    Task ForceSyncFilesAsync(ProjectProfile profile, IReadOnlyList<string> localPaths, long? changeId, IProgress<string>? progress,
+        string backupRoot, CancellationToken ct = default);
     Task LoginAsync(ProjectProfile profile, string password, CancellationToken ct = default);
     /// <summary>Сколько осталось жить тикету; null — не залогинен (тикета нет или истёк).</summary>
     Task<TimeSpan?> GetTicketRemainingAsync(ProjectProfile profile, CancellationToken ct = default);
@@ -85,7 +82,7 @@ public interface IVersionControl
     /// <summary>Сабмиты в области проекта с указанной даты (для карты активности).</summary>
     Task<IReadOnlyList<CommitActivity>> GetActivityAsync(ProjectProfile profile, DateTime since, CancellationToken ct = default);
 
-    Task<IReadOnlyList<PendingChangelist>> GetPendingAsync(ProjectProfile profile, CancellationToken ct = default);
+    Task<IReadOnlyList<PendingChangelist>> GetPendingAsync(ProjectProfile profile, CancellationToken ct = default, bool strict = false);
     /// <summary>Находит изменения вне Perforce (правки без checkout, новые/удалённые файлы) и открывает их в default.</summary>
     Task ReconcileAsync(ProjectProfile profile, IProgress<string>? progress, CancellationToken ct = default);
     Task<long> CreateChangelistAsync(ProjectProfile profile, string description, CancellationToken ct = default);
@@ -93,7 +90,7 @@ public interface IVersionControl
     Task DeleteChangelistAsync(ProjectProfile profile, long changeId, CancellationToken ct = default);
     /// <summary>Переносит файлы в changelist (0 = default).</summary>
     Task MoveFilesAsync(ProjectProfile profile, long targetChange, IReadOnlyList<string> depotPaths, CancellationToken ct = default);
-    Task RevertAsync(ProjectProfile profile, IReadOnlyList<string> depotPaths, IProgress<string>? progress, CancellationToken ct = default);
+    Task RevertAsync(ProjectProfile profile, IReadOnlyList<string> depotPaths, IProgress<string>? progress, CancellationToken ct = default, long? changeId = null);
     /// <summary>Сабмит нумерованного changelist'а.</summary>
     Task SubmitAsync(ProjectProfile profile, long changeId, IProgress<string>? progress, CancellationToken ct = default);
 }

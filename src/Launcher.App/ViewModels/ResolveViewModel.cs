@@ -88,7 +88,7 @@ public sealed class ResolveViewModel : ObservableObject
 
     public ResolveViewModel(IVersionControl vcs, ProjectProfile profile, string projectName, string p4Path, IDialogService dialogs, Action onChanged)
     {
-        _vcs = vcs; _profile = profile; _projectName = projectName; _dialogs = dialogs; _onChanged = onChanged;
+        _vcs = vcs; _profile = profile.Clone(); _projectName = projectName; _dialogs = dialogs; _onChanged = onChanged;
         _mergeTool = MergeTool.Find(p4Path);
         KeepMineAllCommand = new AsyncRelayCommand(_ => ResolveSelectedAsync(Open(), ResolveMode.AcceptYours), _ => !IsBusy && Open().Count > 0);
         TakeTheirsAllCommand = new AsyncRelayCommand(_ => ResolveSelectedAsync(Open(), ResolveMode.AcceptTheirs), _ => !IsBusy && Open().Count > 0);
@@ -138,13 +138,40 @@ public sealed class ResolveViewModel : ObservableObject
         CommandManager.InvalidateRequerySuggested();
     }
 
+    private void BackupLocalFiles(IEnumerable<UnresolvedFile> files, bool allowMissing)
+    {
+        var root = _profile.WorkspaceRoot;
+        try
+        {
+            // При локальном удалении или интеграции нового файла своей версии может ещё не быть.
+            var paths = new List<string>();
+            var missing = new List<string>();
+            foreach (var f in files)
+            {
+                var mayBeMissing = f.Action is "delete" or "move/delete" ||
+                    (f.HaveRev == 0 && f.Action is ("branch" or "integrate"));
+                if (allowMissing && mayBeMissing && LocalBackup.SourcePath(root, f.LocalPath) == null)
+                    missing.Add(f.LocalPath);
+                else
+                    paths.Add(f.LocalPath);
+            }
+            if (paths.Count > 0) LocalBackup.Save(_projectName, root, paths, requireAll: true);
+            if (missing.Any(path => LocalBackup.SourcePath(root, path) != null))
+                throw new IOException("A missing file reappeared. Review your edits and try again.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            throw new IOException($"Backup failed. No local files were replaced.\n{ex.Message}", ex);
+        }
+    }
+
     /// <summary>Выбранным способом решает файлы; спрашивает подтверждение, если решение что-то отбрасывает.</summary>
     public async Task ResolveSelectedAsync(IReadOnlyList<ResolveItemViewModel> items, ResolveMode mode)
     {
         if (items.Count == 0 || IsBusy) return;
         var what = items.Count == 1 ? $"'{items[0].Name}'" : $"{items.Count} files";
         if (mode == ResolveMode.AcceptTheirs &&
-            !_dialogs.Confirm($"Take the server version of {what}?\n\nYour changes in {(items.Count == 1 ? "it" : "them")} are replaced. A copy of your file is saved to the Backups folder first."))
+            !_dialogs.Confirm($"Take the server version of {what}?\n\nThis replaces local changes. Existing files are copied to the launcher's Backups folder first. If a backup fails, nothing is replaced."))
             return;
         if (mode == ResolveMode.AcceptYours &&
             !_dialogs.Confirm($"Keep your version of {what}?\n\nWhen you submit, your version replaces what your teammates submitted in {(items.Count == 1 ? "this file" : "these files")}. Their changes will not be merged in."))
@@ -155,9 +182,10 @@ public sealed class ResolveViewModel : ObservableObject
         foreach (var i in items) { i.State = ResolveState.Working; i.Message = ""; }
         try
         {
-            if (mode == ResolveMode.AcceptTheirs)
-                LocalBackup.Save(_projectName, _profile.WorkspaceRoot, items.Select(i => i.File.LocalPath));
-            var outcomes = await _vcs.ResolveAsync(_profile, items.Select(i => i.File).ToList(), mode, null);
+            var files = items.Select(i => i.File).ToArray();
+            if (mode is ResolveMode.AcceptTheirs or ResolveMode.AutoMerge)
+                await Task.Run(() => BackupLocalFiles(files, allowMissing: true));
+            var outcomes = await _vcs.ResolveAsync(_profile, files, mode, null);
             foreach (var item in items)
             {
                 var o = outcomes.FirstOrDefault(x => string.Equals(x.DepotPath, item.File.DepotPath, StringComparison.OrdinalIgnoreCase));
@@ -203,6 +231,11 @@ public sealed class ResolveViewModel : ObservableObject
         item.Message = "P4Merge is open: save the result and close it.";
         try
         {
+            var local = LocalBackup.SourcePath(_profile.WorkspaceRoot, item.File.LocalPath)
+                ?? throw new IOException("P4Merge needs a local copy. Check the workspace mapping or choose a side.");
+            var original = new FileInfo(local);
+            var modified = original.LastWriteTimeUtc;
+            var length = original.Length;
             var merged = await MergeTool.MergeAsync(_mergeTool, _vcs, _profile, item.File);
             if (merged == null)
             {
@@ -210,9 +243,11 @@ public sealed class ResolveViewModel : ObservableObject
                 item.Message = "P4Merge was closed without saving a result.";
                 return;
             }
-            LocalBackup.Save(_projectName, _profile.WorkspaceRoot, new[] { item.File.LocalPath });
-            var local = item.File.LocalPath;
-            if (File.GetAttributes(local).HasFlag(FileAttributes.ReadOnly)) File.SetAttributes(local, FileAttributes.Normal);
+            BackupLocalFiles(new[] { item.File }, allowMissing: false);
+            original.Refresh();
+            if (original.LastWriteTimeUtc != modified || original.Length != length)
+                throw new IOException($"Your local file changed while P4Merge was open. Merge again with the latest copy. Your merge result is in '{merged}'.");
+            if (original.IsReadOnly) original.IsReadOnly = false;
             File.Copy(merged, local, overwrite: true);
             var outcomes = await _vcs.ResolveAsync(_profile, new[] { item.File }, ResolveMode.AcceptYours, null);
             if (outcomes.Any(o => o.Resolved))

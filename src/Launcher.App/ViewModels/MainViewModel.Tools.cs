@@ -30,6 +30,7 @@ public sealed partial class MainViewModel
     public ICommand ShowShelvesCommand { get; private set; } = null!;
     public ICommand ShowLabelsCommand { get; private set; } = null!;
     public ICommand ShowCleanupCommand { get; private set; } = null!;
+    public ICommand CheckWorkspaceCommand { get; private set; } = null!;
 
     /// <summary>Сколько ваших открытых файлов сейчас открыто и у кого-то ещё.</summary>
     public int SharedCount => PendingFiles.Count(f => f.SharedWith.Length > 0);
@@ -45,12 +46,13 @@ public sealed partial class MainViewModel
         FileHistoryCommand = new AsyncRelayCommand(p => OpenFileHistoryAsync(p), _ => Selected != null);
         DiffPendingCommand = new AsyncRelayCommand(p => DiffPendingAsync(p as PendingFileViewModel), p => p is PendingFileViewModel { File: not null });
         DiffChangeFileCommand = new AsyncRelayCommand(p => DiffChangeFileAsync(p as ChangeFile), p => p is ChangeFile);
-        LockFilesCommand = new AsyncRelayCommand(_ => LockSelectedAsync(@lock: true), _ => SelectedFilesOnly().Count > 0);
-        UnlockFilesCommand = new AsyncRelayCommand(_ => LockSelectedAsync(@lock: false), _ => SelectedFilesOnly().Count > 0);
-        ShelveChangelistCommand = new AsyncRelayCommand(p => ShelveChangelistAsync(Convert.ToInt64(p)), p => p != null && !IsBusy);
-        ShowShelvesCommand = new AsyncRelayCommand(_ => ShowShelvesAsync(), _ => Selected != null);
+        LockFilesCommand = WorkspaceCommand("Locking files…", _ => LockSelectedAsync(@lock: true), _ => SelectedFilesOnly().Count > 0);
+        UnlockFilesCommand = WorkspaceCommand("Unlocking files…", _ => LockSelectedAsync(@lock: false), _ => SelectedFilesOnly().Count > 0);
+        ShelveChangelistCommand = WorkspaceCommand("Shelving files…", p => ShelveChangelistAsync(Convert.ToInt64(p)), p => p != null);
+        ShowShelvesCommand = WorkspaceCommand("Reviewing shelves…", _ => ShowShelvesAsync());
         ShowLabelsCommand = new AsyncRelayCommand(_ => ShowLabelsAsync(), _ => Selected != null && !IsBusy);
-        ShowCleanupCommand = new AsyncRelayCommand(_ => ShowCleanupAsync(), _ => Selected != null && !IsBusy);
+        ShowCleanupCommand = WorkspaceCommand("Reviewing disk cleanup…", _ => ShowCleanupAsync());
+        CheckWorkspaceCommand = new AsyncRelayCommand(_ => ShowWorkspaceCheckAsync(), _ => Selected != null && !IsBusy);
 
         // Раз в 5 минут: не заняли ли коллеги ваши файлы и не освободился ли файл, за которым вы следите.
         var shared = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(5) };
@@ -78,7 +80,7 @@ public sealed partial class MainViewModel
         if (depot == null) return;
         var vm = new FileHistoryViewModel(_vcs, profile, depot, local, type, _diff, _dialogs, CopyToClipboard);
         await vm.LoadAsync();
-        _dialogs.ShowDialog(vm);
+        if (Selected?.Model == profile) _dialogs.ShowDialog(vm);
     }
 
     private async Task DiffPendingAsync(PendingFileViewModel? row)
@@ -118,7 +120,6 @@ public sealed partial class MainViewModel
     private async Task ShelveChangelistAsync(long id)
     {
         var vm = Selected!;
-        if (IsBusy) throw new InvalidOperationException($"Please wait: {BusyText.TrimEnd('…')} is still running.");
         var cl = _changelists.FirstOrDefault(c => c.Id == id);
         if (cl == null || cl.Files.Count == 0) { _dialogs.Error("There is nothing to shelve in this changelist."); return; }
 
@@ -132,14 +133,16 @@ public sealed partial class MainViewModel
             await _vcs.MoveFilesAsync(vm.Model, target, cl.Files.Select(f => f.DepotPath).ToList());
             AppendOutput($"Created CL {target} from the default changelist.");
         }
-        await RunBusyAsync($"Shelving CL {target}…", cancellable: false, async _ =>
+        BusyText = $"Shelving CL {target}…";
+        IsLogOpen = true;
+        Output = "";
+        AppendOutput($"> p4 shelve -f -c {target}");
+        try
         {
-            Output = "";
-            AppendOutput($"> p4 shelve -f -c {target}");
             await _vcs.ShelveAsync(vm.Model, target, new Progress<string>(AppendOutput));
-            AppendOutput($"CL {target} is shelved. Your local files are unchanged; teammates can unshelve it from the Shelves window.");
-        });
-        await RefreshPendingAsync();
+            AppendOutput($"CL {target} is shelved. Your local files are unchanged. Teammates can unshelve it from the Shelves window.");
+        }
+        finally { await RefreshPendingAsync(); }
     }
 
     private async Task ShowShelvesAsync()
@@ -161,32 +164,21 @@ public sealed partial class MainViewModel
         if (vm == null) return;
         var labels = new LabelsViewModel(_vcs, vm.Model);
         await labels.LoadAsync();
+        if (vm != Selected || IsBusy) return;
         _dialogs.ShowDialog(labels);
-        if (labels.SyncTarget is { } label) await SyncToLabelAsync(vm, label);
+        if (labels.SyncTarget is { } label) await SyncAsync(vm, label: label);
     }
 
-    private async Task SyncToLabelAsync(ProfileViewModel vm, string label)
-    {
-        var ok = _dialogs.Confirm(
-            $"Sync the workspace to label '{label}'?\n\nFiles will match the depot as of this label. Newer changes leave your workspace until you press Get Latest. " +
-            "Files you have opened are not touched.");
-        if (!ok) return;
-        if (EditorRunning() && !_dialogs.Confirm("Unreal Editor is running and may lock files. Continue?")) return;
+    private Task ShowWorkspaceCheckAsync() =>
+        RunBusyAsync("Checking workspace…", false, _ => CheckWorkspaceAsync(), openLog: false);
 
-        IReadOnlyList<string> writable = Array.Empty<string>();
-        await RunBusyAsync($"Syncing to {label}…", cancellable: true, async ct =>
-        {
-            Output = "";
-            AppendOutput($"> p4 sync @{label} ({vm.Subtitle})");
-            var result = await _vcs.SyncToLabelAsync(vm.Model, label, new Progress<string>(line =>
-            {
-                AppendOutput(line);
-                if (CodeFileRx.IsMatch(line)) _codeSyncedAt[vm.Model.Id] = DateTime.Now;
-            }), ct);
-            writable = result.WritableNotUpdated;
-            AppendOutput($"Workspace is now at label {label}" + (writable.Count > 0 ? $", except {writable.Count} writable file(s): they were not overwritten." : "."));
-        });
-        _watcher.ResetNotified(vm.Model.Id);
+    private async Task CheckWorkspaceAsync()
+    {
+        if (Selected is not { } vm) return;
+        var check = new WorkspaceCheckViewModel(vm.Model.Clone(), _vcs, _dialogs);
+        _dialogs.ShowDialog(check);
+        if (!check.RestoreAttempted || Selected != vm) return;
+        if (check.BackupPath != null) AppendOutput($"Local copies backed up to {check.BackupPath}");
         await CheckAsync(vm);
         await RefreshPendingAsync();
         await UpdateBuildStateAsync(force: true);

@@ -32,7 +32,7 @@ public sealed class ChangelistHeaderViewModel : ObservableObject
     public int FileCount => Changelist.Files.Count;
     public string CountText => FileCount == 1 ? "1 file" : $"{FileCount} files";
     public int IgnoredCount => Changelist.Files.Count(f => f.IsIgnored);
-    public bool CanSubmit => FileCount > 0;
+    public bool CanSubmit => Changelist.CanSubmit;
 
     public bool IsSelected
     {

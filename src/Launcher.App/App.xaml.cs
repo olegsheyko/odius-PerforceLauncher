@@ -64,10 +64,16 @@ public partial class App : Application
             if (id.HasValue) vm.SelectProfile(id.Value);
             ShowWindow();
         };
-        _tray.CheckAllRequested += () => _ = vm.CheckAllAsync();
+        _tray.IsBusy = () => vm.IsBusy;
+        _tray.CheckAllRequested += () => { if (!vm.IsBusy) _ = vm.CheckAllAsync(); };
         _tray.LaunchRequested += id => _ = vm.LaunchEditorAsync(id);
         _tray.ExitRequested += () =>
         {
+            if (vm.IsBusy)
+            {
+                vm.NotifyBusyOnExit();
+                return;
+            }
             _window.SavePlacement();
             store.Save(settings);
             Shutdown();
@@ -112,6 +118,11 @@ public partial class App : Application
 
         void Restart(bool toTray)
         {
+            if (vm.IsBusy)
+            {
+                _tray!.Notify("Update ready", "Wait for the current operation to finish, then choose Restart to Update.");
+                return;
+            }
             saveState();
             _tray!.Hide();   // иначе в трее остаётся «призрак» старой иконки
             try { updater.ApplyAndRestart(toTray); }

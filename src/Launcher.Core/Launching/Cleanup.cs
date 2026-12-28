@@ -1,18 +1,16 @@
-using PerforceLauncher.Core.Models;
-
 namespace PerforceLauncher.Core.Launching;
 
-/// <summary>Папка, которую можно безопасно очистить: размер, число файлов и чем это чревато.</summary>
+/// <summary>Папка для очистки, её размер и последствия удаления.</summary>
 public sealed record CleanupItem(string Id, string Title, string Description, string Path, long Bytes, int Files, bool Recommended)
 {
     public bool Exists => Files > 0 || Bytes > 0;
+    internal IReadOnlyList<string> PluginFolders { get; init; } = Array.Empty<string>();
 }
 
 public sealed record CleanupResult(long FreedBytes, IReadOnlyList<string> Failures);
 
 /// <summary>
-/// Что в проекте Unreal занимает место и восстанавливается сборкой: Intermediate, DerivedDataCache, Saved (логи, краши, автосохранения), Binaries.
-/// Удаляется только из явного белого списка папок внутри папки проекта: ничего из Content, Source и Config не затрагивается.
+/// Очистка по списку папок проекта Unreal. Автосохранения и резервные копии нельзя восстановить сборкой.
 /// </summary>
 public static class CleanupScanner
 {
@@ -24,20 +22,20 @@ public static class CleanupScanner
         new("ddc", "DerivedDataCache", "Local asset cache. It rebuilds itself, but the first editor start will be slow.", "DerivedDataCache", false),
         new("logs", "Saved\\Logs", "Editor logs.", @"Saved\Logs", true),
         new("crashes", "Saved\\Crashes", "Crash reports.", @"Saved\Crashes", true),
-        new("autosaves", "Saved\\Autosaves", "Editor autosaves of maps and assets. Not needed once everything is saved.", @"Saved\Autosaves", true),
-        new("backup", "Saved\\Backup", "Backup copies of assets made by the editor.", @"Saved\Backup", true),
+        new("autosaves", "Saved\\Autosaves", "These may be the only copies of unsaved maps and assets. Deleting them is permanent.", @"Saved\Autosaves", false),
+        new("backup", "Saved\\Backup", "Earlier versions of assets saved by Unreal. A rebuild cannot restore them.", @"Saved\Backup", false),
         new("binaries", "Binaries", "Compiled project DLLs. The project must be built again after deleting them.", "Binaries", false),
     };
 
     /// <summary>Папки проекта и (отдельными пунктами) Intermediate/Binaries плагинов проекта с размерами.</summary>
     public static IReadOnlyList<CleanupItem> Scan(string uprojectPath)
     {
-        var root = System.IO.Path.GetDirectoryName(uprojectPath)!;
+        var root = ProjectRoot(uprojectPath);
         var items = new List<CleanupItem>();
         foreach (var spec in Specs)
         {
-            var dir = System.IO.Path.Combine(root, spec.RelativePath);
-            var (bytes, files) = Measure(dir);
+            var dir = Path.Combine(root, spec.RelativePath);
+            var (bytes, files) = IsInside(root, dir) ? Measure(dir) : (0L, 0);
             items.Add(new CleanupItem(spec.Id, spec.Title, spec.Description, dir, bytes, files, spec.Recommended));
         }
 
@@ -45,20 +43,20 @@ public static class CleanupScanner
         foreach (var (id, title, sub, desc, rec) in new[]
                  {
                      ("plugin-intermediate", "Plugins\\*\\Intermediate", "Intermediate", "Temporary build files of the project plugins. A build recreates them.", true),
-                     ("plugin-binaries", "Plugins\\*\\Binaries", "Binaries", "Compiled DLLs of the project plugins. A rebuild is needed after deleting them.", false),
+                     ("plugin-binaries", "Plugins\\*\\Binaries", "Binaries", "Some plugins ship without source. You may need to reinstall them to recover their DLLs.", false),
                  })
         {
             long bytes = 0; var files = 0;
             var dirs = new List<string>();
-            var pluginsDir = System.IO.Path.Combine(root, "Plugins");
-            if (Directory.Exists(pluginsDir))
-                foreach (var d in SafeDirs(pluginsDir, sub, maxDepth: 4))
-                {
-                    var (b, f) = Measure(d);
-                    bytes += b; files += f; dirs.Add(d);
-                }
-            // Для пункта по плагинам Path — сама папка Plugins; список папок восстанавливается при удалении.
-            items.Add(new CleanupItem(id, title, desc, pluginsDir, bytes, files, rec));
+            var pluginsDir = Path.Combine(root, "Plugins");
+            foreach (var d in PluginFolders(root, pluginsDir, sub))
+            {
+                var (b, f) = Measure(d);
+                if (f == 0) continue;
+                bytes += b; files += f; dirs.Add(d);
+            }
+            // Не удаляем папки плагинов, появившиеся после замера.
+            items.Add(new CleanupItem(id, title, desc, pluginsDir, bytes, files, rec) { PluginFolders = dirs });
         }
         return items;
     }
@@ -66,59 +64,121 @@ public static class CleanupScanner
     /// <summary>Удаляет выбранные пункты. Возвращает освобождённые байты и список того, что не удалось (файл занят и т.п.).</summary>
     public static CleanupResult Delete(string uprojectPath, IEnumerable<CleanupItem> items, Action<string>? progress = null)
     {
-        var root = System.IO.Path.GetDirectoryName(uprojectPath)!;
+        var root = ProjectRoot(uprojectPath);
+        if (!IsInside(root, uprojectPath) || !File.Exists(uprojectPath))
+            return new CleanupResult(0, new[] { "The project file is missing or linked. Check the project path before cleaning up." });
         long freed = 0;
         var failures = new List<string>();
         foreach (var item in items)
         {
+            if (!item.Exists) continue;
             progress?.Invoke(item.Title);
-            var targets = item.Id switch
+            var spec = Specs.FirstOrDefault(s => s.Id == item.Id);
+            if (spec == null && item.Id is not ("plugin-intermediate" or "plugin-binaries")) continue;
+            var expected = Path.Combine(root, spec?.RelativePath ?? "Plugins");
+            if (!string.Equals(item.Path, expected, StringComparison.OrdinalIgnoreCase))
             {
-                "plugin-intermediate" => SafeDirs(System.IO.Path.Combine(root, "Plugins"), "Intermediate", 4).ToList(),
-                "plugin-binaries" => SafeDirs(System.IO.Path.Combine(root, "Plugins"), "Binaries", 4).ToList(),
-                _ => Specs.Where(s => s.Id == item.Id).Select(s => System.IO.Path.Combine(root, s.RelativePath)).ToList(),
-            };
+                failures.Add($"{item.Title}: The project path changed. Measure again.");
+                continue;
+            }
+            var targets = spec == null ? item.PluginFolders : new[] { expected };
             foreach (var dir in targets)
             {
-                // Защита: только внутри папки проекта и только существующие папки из белого списка имён.
-                if (!IsInside(root, dir) || !Directory.Exists(dir)) continue;
-                var (bytes, _) = Measure(dir);
-                try { Directory.Delete(dir, recursive: true); freed += bytes; }
-                catch (Exception ex)
+                try
                 {
-                    // Часть файлов могла удалиться до ошибки: считаем, что освободилось то, чего больше нет.
-                    var (left, _) = Measure(dir);
-                    freed += Math.Max(0, bytes - left);
-                    failures.Add($"{System.IO.Path.GetRelativePath(root, dir)}: {ex.Message}");
+                    if (spec == null)
+                    {
+                        var name = item.Id == "plugin-intermediate" ? "Intermediate" : "Binaries";
+                        if (!IsInside(expected, dir) || !Path.GetFileName(dir).Equals(name, StringComparison.OrdinalIgnoreCase) ||
+                            !HasPluginDescriptor(Path.GetDirectoryName(dir)!))
+                            throw new IOException("The plugin folder changed. Measure again.");
+                    }
+                    DeleteFolder(root, new DirectoryInfo(dir), ref freed);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    failures.Add($"{Path.GetRelativePath(root, dir)}: {ex.Message}");
                 }
             }
         }
         return new CleanupResult(freed, failures);
     }
 
-    public static bool IsInside(string root, string path)
+    private static string ProjectRoot(string path)
     {
-        var r = System.IO.Path.GetFullPath(root).TrimEnd('\\', '/') + System.IO.Path.DirectorySeparatorChar;
-        var p = System.IO.Path.GetFullPath(path).TrimEnd('\\', '/') + System.IO.Path.DirectorySeparatorChar;
-        return p.StartsWith(r, StringComparison.OrdinalIgnoreCase) && p.Length > r.Length;
+        if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            path.StartsWith(@"\\.\", StringComparison.Ordinal) || !Path.GetExtension(path).Equals(".uproject", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Choose a project file before cleaning up.");
+        return Path.GetDirectoryName(Path.GetFullPath(path))!;
     }
 
-    private static IEnumerable<string> SafeDirs(string start, string name, int maxDepth)
+    public static bool IsInside(string root, string path)
     {
-        var stack = new Stack<(string Dir, int Depth)>();
-        stack.Push((start, 0));
-        while (stack.Count > 0)
+        if (!Path.IsPathFullyQualified(root) || !Path.IsPathFullyQualified(path)) return false;
+        var prefix = Path.GetFullPath(root).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        var full = Path.GetFullPath(path);
+        if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || full.Length <= prefix.Length) return false;
+
+        // Проверяем и предков проекта, и промежуточные каталоги вроде Saved или Plugins.
+        var current = Path.GetPathRoot(full)!;
+        try
         {
-            var (dir, depth) = stack.Pop();
-            string[] subs;
-            try { subs = Directory.GetDirectories(dir); } catch { continue; }
-            foreach (var s in subs)
+            foreach (var part in full[current.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
             {
-                var n = System.IO.Path.GetFileName(s);
-                if (n.Equals(name, StringComparison.OrdinalIgnoreCase)) { yield return s; continue; }   // внутрь найденной не заходим
-                if (depth < maxDepth && n is not ("Source" or "Content" or "Resources")) stack.Push((s, depth + 1));
+                if (part[^1] is '.' or ' ' || part.Contains(':')) return false;
+                current = Path.Combine(current, part);
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return false;
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private static bool HasPluginDescriptor(string dir) =>
+        Directory.EnumerateFiles(dir, "*.uplugin").Any(f => (File.GetAttributes(f) & FileAttributes.ReparsePoint) == 0);
+
+    private static IEnumerable<string> PluginFolders(string root, string start, string name, int depth = 0)
+    {
+        if (!IsInside(root, start)) yield break;
+        string[] subs;
+        try { subs = Directory.GetDirectories(start); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { subs = Array.Empty<string>(); }
+        foreach (var dir in subs)
+        {
+            if (Path.GetFileName(dir).ToLowerInvariant() is
+                "content" or "config" or "source" or "resources" or "saved" or "intermediate" or "binaries") continue;
+            if (!IsInside(root, dir)) continue;
+            bool plugin;
+            try { plugin = HasPluginDescriptor(dir); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            if (plugin)
+            {
+                var target = Path.Combine(dir, name);
+                if (IsInside(root, target)) yield return target;
+            }
+            else if (depth < 3)
+                foreach (var child in PluginFolders(root, dir, name, depth + 1)) yield return child;
+        }
+    }
+
+    private static void DeleteFolder(string root, DirectoryInfo dir, ref long freed)
+    {
+        // Не удаляем ссылки внутри выбранного дерева и не идём по ним.
+        if (!IsInside(root, dir.FullName))
+            throw new IOException("Linked or inaccessible folder. Check the project and measure again.");
+        foreach (var entry in dir.EnumerateFileSystemInfos())
+        {
+            if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"Skipped a linked file or folder ({entry.Name}).");
+            if (entry is DirectoryInfo sub) DeleteFolder(root, sub, ref freed);
+            else
+            {
+                var size = ((FileInfo)entry).Length;
+                entry.Delete();
+                freed += size;
             }
         }
+        dir.Delete();
     }
 
     private static (long Bytes, int Files) Measure(string dir)

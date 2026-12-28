@@ -21,6 +21,7 @@ public sealed class TrayNotifier : INotifier, IDisposable
     public event Action? UpdateRequested;
 
     private string? _updateVersion;
+    public Func<bool> IsBusy { get; set; } = () => false;
 
     /// <summary>Скачанное обновление: в меню появляется «Restart to Update».</summary>
     public void SetUpdateReady(string version)
@@ -35,6 +36,13 @@ public sealed class TrayNotifier : INotifier, IDisposable
     public TrayNotifier()
     {
         BuildMenu();
+        _menu.Opening += (_, _) =>
+        {
+            // Открыть главное окно можно всегда, в том числе для отмены операции.
+            var enabled = !IsBusy();
+            foreach (ToolStripItem item in _menu.Items)
+                if (item.Tag is not "open") item.Enabled = enabled;
+        };
         _icon = new NotifyIcon
         {
             Icon = LoadAppIcon(),
@@ -62,7 +70,7 @@ public sealed class TrayNotifier : INotifier, IDisposable
         _menu.Items.Clear();
         var open = new ToolStripMenuItem("Open Perforce Launcher", null, (_, _) => ActivateRequested?.Invoke(null))
         {
-            Font = new Font(_menu.Font, FontStyle.Bold),
+            Font = new Font(_menu.Font, FontStyle.Bold), Tag = "open",
         };
         _menu.Items.Add(open);
         if (_updateVersion != null)
@@ -74,7 +82,7 @@ public sealed class TrayNotifier : INotifier, IDisposable
                 launch.DropDownItems.Add(name.Replace("&", "&&"), null, (_, _) => LaunchRequested?.Invoke(id));
             _menu.Items.Add(launch);
         }
-        _menu.Items.Add("Check for Updates", null, (_, _) => CheckAllRequested?.Invoke());
+        _menu.Items.Add("Check for New Commits", null, (_, _) => CheckAllRequested?.Invoke());
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add("Exit", null, (_, _) => ExitRequested?.Invoke());
     }

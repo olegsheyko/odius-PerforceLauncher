@@ -291,10 +291,11 @@ public sealed class LabelsViewModel : ObservableObject
     private void ApplyFilter()
     {
         var words = _filter.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var previous = SelectedItem;
         Items.Clear();
         foreach (var l in _all.Where(l => words.All(w => l.Name.Contains(w, StringComparison.OrdinalIgnoreCase) || l.Owner.Contains(w, StringComparison.OrdinalIgnoreCase) || l.FullDescription.Contains(w, StringComparison.OrdinalIgnoreCase))))
             Items.Add(l);
-        SelectedItem = Items.FirstOrDefault();
+        SelectedItem = previous != null && Items.Contains(previous) ? previous : null;
         OnPropertyChanged(nameof(IsEmpty));
     }
 }
@@ -305,8 +306,9 @@ public sealed class CleanupItemViewModel : ObservableObject
 {
     private bool _checked;
 
-    public CleanupItemViewModel(CleanupItem item) { Item = item; _checked = item.Recommended && item.Exists; }
+    public CleanupItemViewModel(CleanupItem item) { Item = item; _checked = item.Recommended && item.Exists && !IsRecovery; }
     public CleanupItem Item { get; }
+    internal bool IsRecovery => Item.Id is "autosaves" or "backup";
     public string Title => Item.Title;
     public string Description => Item.Description;
     public bool Exists => Item.Exists;
@@ -340,6 +342,7 @@ public sealed class CleanupViewModel : ObservableObject
     public string Status { get => _status; private set => Set(ref _status, value); }
     public string Error { get => _error; private set => Set(ref _error, value); }
     public long TotalBytes => Items.Sum(i => i.Item.Bytes);
+    public bool IsDeleting { get; private set; }
     public long SelectedBytes => Items.Where(i => i.IsChecked).Sum(i => i.Item.Bytes);
     public string SelectedText => $"Selected: {CleanupItemViewModel.FormatBytes(SelectedBytes)} of {CleanupItemViewModel.FormatBytes(TotalBytes)}";
 
@@ -374,22 +377,33 @@ public sealed class CleanupViewModel : ObservableObject
 
     private async Task DeleteAsync()
     {
-        if (_editorRunning()) { _dialogs.Error("Unreal Editor is running. Close it first: it keeps these files open."); return; }
-        var chosen = Items.Where(i => i.IsChecked && i.Exists).Select(i => i.Item).ToList();
-        var warn = chosen.Where(i => !i.Recommended).Select(i => i.Title).ToList();
-        var msg = $"Delete {string.Join(", ", chosen.Select(i => i.Title))}?\n\nThis frees {CleanupItemViewModel.FormatBytes(chosen.Sum(i => i.Bytes))}. Content, Source and Config are not touched." +
-                  (warn.Count > 0 ? $"\n\nNote: {string.Join(" and ", warn)} take{(warn.Count == 1 ? "s" : "")} a long time to rebuild." : "");
-        if (!_dialogs.Confirm(msg)) return;
+        if (IsBusy) return;
+        var selected = Items.Where(i => i.IsChecked && i.Exists).ToArray();
+        if (selected.Length == 0) return;
+        if (_editorRunning()) { Error = "Close Unreal Editor before deleting files."; return; }
+        var recovery = selected.Where(i => i.IsRecovery).Select(i => new ReviewItem(i.Title, i.SizeText)).ToArray();
+        var chosen = selected.Select(i => i.Item).ToArray();
+        var size = CleanupItemViewModel.FormatBytes(chosen.Sum(i => i.Bytes));
+        if (!_dialogs.Confirm($"Permanently delete {string.Join(", ", chosen.Select(i => i.Title))}?\n\n" +
+            $"Project file: {_uproject}\nEstimated space to free: {size}\n\nDeleted files bypass the Recycle Bin." +
+            (chosen.Any(i => i.Id is "binaries" or "plugin-binaries")
+                ? "\n\nYou may need to rebuild the project or reinstall plugins." : ""))) return;
+        if (recovery.Length != 0 && !new ReviewPrompt("Delete recovery copies?", _uproject,
+            "These folders may contain the only copy of your latest work. Unreal cannot rebuild deleted autosaves or backups.",
+            recovery, "Copy anything you need elsewhere first. Cancel stops the entire cleanup.",
+            "Delete recovery copies").Ask(_dialogs)) return;
+        if (_editorRunning()) { Error = "Close Unreal Editor before deleting files."; return; }
         IsBusy = true; Error = "";
         try
         {
+            IsDeleting = true;
             Status = "Deleting…";
             var result = await Task.Run(() => CleanupScanner.Delete(_uproject, chosen));
             Status = $"Freed {CleanupItemViewModel.FormatBytes(result.FreedBytes)}.";
-            if (result.Failures.Count > 0) Error = "Some files could not be deleted (in use?):\n" + string.Join("\n", result.Failures.Take(5));
+            if (result.Failures.Count > 0) Error = "Some folders could not be fully cleaned.\n" + string.Join("\n", result.Failures.Take(5));
         }
-        catch (Exception ex) { Error = ex.Message; }
-        finally { IsBusy = false; }
+        catch (Exception ex) { Error = ex.Message; Status = ""; }
+        finally { IsDeleting = false; IsBusy = false; }
         await ScanAsync(keepStatus: true);
     }
 }

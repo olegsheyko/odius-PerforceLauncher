@@ -11,24 +11,38 @@
         </DockPanel>
 
         <StackPanel DockPanel.Dock="Top" Margin="0,0,0,10">
-            <TextBlock Text="Clean up generated files" FontSize="18" FontWeight="SemiBold" FontFamily="{StaticResource DisplayFont}"/>
+            <TextBlock Text="Clean up project folders" FontSize="18" FontWeight="SemiBold" FontFamily="{StaticResource DisplayFont}"/>
             <TextBlock Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}"
-                       Text="These folders are created by Unreal and can be rebuilt. Your Content, Source and Config are never touched. Close the editor first."/>
+                       Text="Close Unreal Editor first. Review the selected folders before deleting them. Linked folders are skipped."/>
+            <TextBlock Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{StaticResource Warn}"
+                       Text="Autosaves and backups are off by default. Deleting them can permanently erase unsaved work."/>
             <TextBlock Text="{Binding SelectedText}" Margin="0,8,0,0" FontWeight="SemiBold"/>
             <TextBlock Text="{Binding Status}" Foreground="{StaticResource Ok}" FontSize="12" Margin="0,4,0,0"
                        Visibility="{Binding Status, Converter={StaticResource HasValueToVis}}"/>
-            <TextBlock Text="{Binding Error}" Foreground="{StaticResource Danger}" TextWrapping="Wrap" Margin="0,6,0,0"
-                       Visibility="{Binding Error, Converter={StaticResource HasValueToVis}}"/>
+            <ScrollViewer MaxHeight="78" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                          Visibility="{Binding Error, Converter={StaticResource HasValueToVis}}">
+                <TextBlock Text="{Binding Error}" Foreground="{StaticResource Danger}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+            </ScrollViewer>
         </StackPanel>
 
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <ItemsControl ItemsSource="{Binding Items}" Margin="0,0,8,0">
+                <ItemsControl.Style>
+                    <Style TargetType="ItemsControl">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsBusy}" Value="True">
+                                <Setter Property="IsEnabled" Value="False"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </ItemsControl.Style>
                 <ItemsControl.ItemTemplate>
                     <DataTemplate>
                         <Border Margin="0,0,0,8" Padding="14,10" CornerRadius="10" Background="#0AFFFFFF" BorderBrush="{StaticResource CardBorder}" BorderThickness="1">
                             <DockPanel>
                                 <TextBlock DockPanel.Dock="Right" Text="{Binding SizeText}" VerticalAlignment="Center" Margin="12,0,0,0" Foreground="{StaticResource TextSecondary}"/>
-                                <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay}" IsEnabled="{Binding Exists}" VerticalAlignment="Center" MinWidth="0" Margin="0,0,10,0"/>
+                                <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay}" IsEnabled="{Binding Exists}" AutomationProperties.Name="{Binding Title}"
+                                          VerticalAlignment="Center" MinWidth="0" Margin="0,0,10,0"/>
                                 <StackPanel>
                                     <TextBlock Text="{Binding Title}" FontWeight="SemiBold"/>
                                     <TextBlock Text="{Binding Description}" FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource TextMuted}"/>
